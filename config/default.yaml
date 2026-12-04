@@ -10,14 +10,14 @@ filepaths:
 zonostrophy:
   regime: strongly_zonostrophic
   presets:
-    strongly_zonostrophic: # R_beta = 5; forcing is sub-grid at nx=32
-      epsilon: 1.3e-13
-      drag: 1.7e-10
-      kmin: 18
-      kmax: 20
-    weakly_zonostrophic: # R_beta = 2
-      epsilon: 1.3e-11
-      drag: 1.7e-8
+    strongly_zonostrophic: # R_beta = 2 (k_Rh = 3, k_eps = 6); forcing resolved at nx=32
+      epsilon: 2.63e-11
+      drag: 3.32e-8
+      kmin: 7
+      kmax: 8
+    weakly_zonostrophic: # R_beta = 0.5 (k_Rh = 3, k_eps = 1.5)
+      epsilon: 2.69e-8
+      drag: 3.40e-5
       kmin: 7
       kmax: 8
 
@@ -54,9 +54,9 @@ plotting:
 
 ml:
   enabled: true # filesystem sorts into model_type anyway; better to use zero if not enabled for clarity
-  model_type: cnn # can be a list
+  model_type: [fno, rno, gru] # can be a list
   optimiser: AdamW
-  device: 'cpu' # 'cpu' or 'gpu' <-- gotta be careful here w cuda supported jaxlib. 
+  device: 'gpu' # 'cpu' or 'gpu' <-- gotta be careful here w cuda supported jaxlib. 
   n_train: 7
   n_test: 3
   start_curriculum: 1     # initial window length in steps
