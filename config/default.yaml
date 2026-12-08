@@ -56,9 +56,9 @@ plotting:
 
 ml:
   enabled: true # filesystem sorts into model_type anyway; better to use zero if not enabled for clarity
-  model_type: [fno, rno, gru] # can be a list
+  model_type: cnn # can be a list
   optimiser: AdamW
-  device: 'gpu' # 'cpu' or 'gpu' <-- gotta be careful here w cuda supported jaxlib. 
+  device: 'cpu' # 'cpu' or 'gpu' <-- gotta be careful here w cuda supported jaxlib. 
   n_train: 7
   n_test: 3
   start_curriculum: 1     # initial window length in steps
