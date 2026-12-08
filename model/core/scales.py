@@ -13,6 +13,77 @@ class RhinesScales:
     time: float
 
 
+def _wavenumber(modes: float, length: float) -> float:
+    return 2.0 * math.pi * modes / length
+
+
+def _modes(wavenumber: float, length: float) -> float:
+    return wavenumber * length / (2.0 * math.pi)
+
+
+def zonostrophy_preset(
+    R_beta: float,
+    U: float,
+    Lx: float,
+    nz: int = 1,
+    *,
+    beta: float | None = None,
+    friction_modes: float | None = None,
+) -> dict:
+    """Dimensional (beta, epsilon, drag) giving a target zonostrophy index.
+
+    Uses the same conventions as the zonostrophy diagnostic:
+        U     = sqrt(epsilon / drag)              (energy balance)
+        k_Rh  = sqrt(beta / U)
+        k_beta = (beta**3 / (epsilon / nz))**(1/5)
+        R_beta = k_beta / k_Rh
+        k_fr  = drag / U                          (friction-arrest scale)
+    These imply k_fr = nz * k_Rh * R_beta**-5, so for fixed k_Rh, lowering
+    R_beta by 4 pushes k_fr up by 1024. Pass ``beta`` to fix the Rhines scale
+    (good for R_beta > 1), or ``friction_modes`` to fix k_fr in domain modes
+    (needed for R_beta < 1, where k_fr must sit below the forcing scale).
+    """
+    if (beta is None) == (friction_modes is None):
+        raise ValueError("Give exactly one of beta or friction_modes")
+    if friction_modes is not None:
+        k_fr = _wavenumber(friction_modes, Lx)
+        k_Rh = k_fr * R_beta**5 / nz
+        beta = U * k_Rh**2
+    else:
+        k_Rh = math.sqrt(beta / U)
+    k_beta = R_beta * k_Rh
+    epsilon = nz * beta**3 / k_beta**5
+    drag = epsilon / U**2
+    return {"beta": beta, "epsilon": epsilon, "drag": drag}
+
+
+def zonostrophy_diagnostics(params: dict) -> dict:
+    """Expected regime scales (in domain Fourier modes) from dimensional params."""
+    lx = float(params["Lx"])
+    beta = float(params["beta"])
+    eps = float(params.get("epsilon", 0.0))
+    drag = float(params.get("drag", 0.0))
+    nz = int(params.get("nz", 1))
+    if eps <= 0 or drag <= 0 or beta <= 0:
+        return {}
+    U = math.sqrt(eps / drag)
+    k_Rh = math.sqrt(beta / U)
+    k_beta = (beta**3 * nz / eps) ** 0.2
+    k_fr = drag / U
+    k_f = _wavenumber(0.5 * (float(params["kmin"]) + float(params["kmax"])), lx)
+    return {
+        "U": U,
+        "R_beta": k_beta / k_Rh,
+        "k_Rh_modes": _modes(k_Rh, lx),
+        "k_beta_modes": _modes(k_beta, lx),
+        "k_fr_modes": _modes(k_fr, lx),
+        "k_forcing_modes": _modes(k_f, lx),
+        # drag rate relative to the eddy rate at the forcing scale; >~1 means
+        # forcing-scale eddies are damped before they turn over (no cascade).
+        "drag_over_forcing_eddy_rate": drag / (U * k_f),
+    }
+
+
 def nondimensionalise(params: dict) -> tuple[dict, RhinesScales]:
     """Convert dimensional QG parameters to Rhines-scaled parameters."""
     nondim = params.get("nondimensional", True) # there isn't a nondim in default.yaml, so true unless explicitly set in coarsen.
@@ -31,7 +102,15 @@ def nondimensionalise(params: dict) -> tuple[dict, RhinesScales]:
 
     # n_jets is a meridional Fourier-mode count: k_R = 2*pi*n_jets/Ly.
     length = ly
-    if beta > 0:
+    epsilon = float(params.get("epsilon", 0.0))
+    drag = float(params.get("drag", 0.0))
+    if epsilon > 0 and drag > 0:
+        # Energy-balance velocity U = sqrt(epsilon/drag), so U ~ 1 in model
+        # units in every regime. This equals beta/k_R^2 when the Rhines scale
+        # sits at n_jets (zonostrophic presets), but stays O(1) when beta is
+        # weak and friction sets the eddy scale (R_beta < 1).
+        velocity = math.sqrt(epsilon / drag)
+    elif beta > 0:
         # Classic Rhines scaling: U = beta / k_R^2
         k_R = (2.0 * math.pi * float(n_jets)) / ly
         velocity = beta / k_R**2
@@ -43,7 +122,7 @@ def nondimensionalise(params: dict) -> tuple[dict, RhinesScales]:
     scaled = dict(params)
     scaled["Lx"] = lx / length
     scaled["Ly"] = ly / length
-    scaled["beta"] = (2.0 * math.pi * n_jets) ** 2
+    scaled["beta"] = beta * length * time
     scaled["Ld"] = float(params["Ld"]) / length
     scaled["U1"] = float(params.get("U1", 0.0)) / velocity
     scaled["U2"] = float(params.get("U2", 0.0)) / velocity

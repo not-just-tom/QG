@@ -61,6 +61,7 @@ from model.utils.logging import configure_logging
 from model.utils.plotting import find_output_dir, gif_that, Plotter
 from model.core.steppers import SteppedModel, AB3Stepper, CNABStepper
 from model.core.model import QGM
+from model.core.scales import zonostrophy_diagnostics
 import logging
 import functools
 import os
@@ -163,6 +164,16 @@ def run(cfg):
         validation_rollout,
         validation_rollout * low_res_dt * hr_physics_model.time_scale / (24.0 * 3600.0),
     )
+
+    zdiag = zonostrophy_diagnostics(params)
+    if zdiag:
+        if zdiag["k_fr_modes"] >= params["kmin"]:
+            logger.warning(
+                "Friction-arrest scale (mode %.3g) is at/below the forcing scale "
+                "(mode %s): no inverse cascade, and with nz=2 bottom drag freezes the "
+                "lower layer, leaving the upper layer undamped (likely blow-up).",
+                zdiag["k_fr_modes"], params["kmin"],
+            )
 
     timing_metadata = {
         'nsteps': int(nsteps),

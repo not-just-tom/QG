@@ -142,25 +142,30 @@ class SteppedModel:
             return unwrap_state(state)
         return state
 
-    def _apply_stochastic_forcing(self, state, *, forcing_key):
+    def _apply_stochastic_forcing(self, state, *, forcing_key, dt):
         apply_stochastic_forcing = getattr(self.model, "apply_stochastic_forcing", None)
         if apply_stochastic_forcing is not None:
-            return apply_stochastic_forcing(state, forcing_key=forcing_key)
+            return apply_stochastic_forcing(
+                state, forcing_key=forcing_key, dt=dt
+            )
 
         inner_state = self._unwrap_state(state)
         stochastic_update = self.model.do_stochastic_forcing(
             inner_state,
             forcing_key=forcing_key,
+            dt=dt,
         )
         return inner_state.update(qh=inner_state.qh + stochastic_update.qh)
 
     def _apply_postprocessing(self, state):
         apply_postprocessing = getattr(self.model, "apply_postprocessing", None)
         if apply_postprocessing is not None:
-            return apply_postprocessing(state)
+            return apply_postprocessing(state, dt=self.stepper.dt)
 
         postprocessed_state = self.model.dealias(state)
-        return self.model.apply_exact_step_filter(postprocessed_state)
+        return self.model.apply_exact_step_filter(
+            postprocessed_state, dt=self.stepper.dt
+        )
 
     def step_model(self, stepper_state, /, closure_params=None):
         # Apply model step
@@ -182,6 +187,7 @@ class SteppedModel:
         updated_state = self._apply_stochastic_forcing(
             new_stepper_state.state,
             forcing_key=forcing_key,
+            dt=self.stepper.dt,
         )
         postprocessed_state = self._apply_postprocessing(updated_state)
         new_stepper_state = new_stepper_state.update(
@@ -244,6 +250,13 @@ class SteppedModel:
         taus = []
 
         Lr, U_rms = jax.vmap(self.model.rhines_length)(states.state)
+        # Eddy scale is the smaller of the Rhines and friction-arrest lengths
+        # (L_fr = U/drag): weakly zonostrophic runs are friction-limited, so
+        # Rhines alone would give a huge spinup there.
+        drag = getattr(self.model, "drag", 0.0)
+        if drag:
+            L_fr = U_rms / drag
+            Lr = jnp.minimum(Lr, L_fr)
         tau = jnp.where(U_rms > 0.0, Lr / (U_rms + 1e-12), jnp.inf)
         taus.append(tau)
 

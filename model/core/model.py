@@ -174,11 +174,41 @@ class QGM(Kernel):
         """Dealias filter as a property."""
         return self._get_dealias_filter()
 
-    def apply_exact_step_filter(self, state: states.State) -> states.State:
-        """Apply exact spectral damping after each explicit step."""
+    def apply_drag(self, state: states.State, dt: float) -> states.State:
+        """Apply the exact linear bottom-drag update for one model step."""
+        if self.nz == 2:
+            b = self.drag * self._K2 * self._A[1, 1]
+            a = self.drag * self._K2 * self._A[1, 0]
+            bdt = b * dt
+            exp_bdt = jnp.exp(bdt)
+            safe_b = jnp.where(b == 0, 1.0, b)
+            phi = jnp.where(b == 0, dt, jnp.expm1(bdt) / safe_b)
+            q1, q2 = state.qh[0], state.qh[1]
+            qh = jnp.stack([q1, a * phi * q1 + exp_bdt * q2])
+        else:
+            decay = jnp.where(
+                self._K2 == 0,
+                1.0,
+                jnp.exp(-self.drag * dt),
+            )
+            qh = state.qh * jnp.expand_dims(decay, 0)
+        return state.update(qh=qh)
+
+    def apply_exact_step_filter(
+        self, state: states.State, *, dt: float | None = None
+    ) -> states.State:
+        """Apply exact bottom drag and spectral damping after each step."""
+        step_dt = self.dt if dt is None else dt
+        state = self.apply_drag(state, step_dt)
         return state.update(qh=state.qh * jnp.expand_dims(self._exact_step_filter, 0))
 
-    def do_stochastic_forcing(self, state: states.State, forcing_key: jax.Array | None = None) -> states.State:
+    def do_stochastic_forcing(
+        self,
+        state: states.State,
+        forcing_key: jax.Array | None = None,
+        *,
+        dt: float | None = None,
+    ) -> states.State:
         """Apply stochastic forcing.
         
         Provides the qh increment to the state due to stochastic forcing, avoiding stepping states. 
@@ -190,7 +220,7 @@ class QGM(Kernel):
                 _q_shape=state._q_shape,
             )
 
-        forcing = super().do_stochastic_forcing(forcing_key)
+        forcing = super().do_stochastic_forcing(forcing_key, dt=dt)
 
         return states.State(
             qh=forcing,

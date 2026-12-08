@@ -47,12 +47,13 @@ class ForcedModel:
             param_aux=steppers.PassWeights(param_aux),
         )
 
-    def apply_stochastic_forcing(self, state, *, forcing_key=None):
+    def apply_stochastic_forcing(self, state, *, forcing_key=None, dt=None):
         """Apply stochastic forcing while preserving the forced-state wrapper."""
         inner_state = self.unwrap_state(state)
         stochastic_update = self.model.do_stochastic_forcing(
             inner_state,
             forcing_key=forcing_key,
+            dt=dt,
         )
         updated_inner_state = inner_state.update(
             qh=inner_state.qh + stochastic_update.qh
@@ -64,14 +65,14 @@ class ForcedModel:
             )
         return updated_inner_state
 
-    def apply_postprocessing(self, state):
+    def apply_postprocessing(self, state, *, dt=None):
         """Apply dealiasing and exact-step filtering while preserving the wrapper."""
         if isinstance(state, ForcedModelState):
             wrapped_state = state
         else:
             wrapped_state = self.wrap_state(state, None)
         postprocessed_state = self.dealias(wrapped_state)
-        return self.apply_exact_step_filter(postprocessed_state)
+        return self.apply_exact_step_filter(postprocessed_state, dt=dt)
 
     def get_full_state(self, state):
         """Expand a wrapped partial state into an *unwrapped* full
@@ -104,10 +105,12 @@ class ForcedModel:
             param_aux=state.param_aux,
         )
 
-    def apply_exact_step_filter(self, state):
+    def apply_exact_step_filter(self, state, *, dt=None):
         """Apply wrapped model's exact post-step spectral damping."""
         return ForcedModelState(
-            model_state=self.model.apply_exact_step_filter(state.model_state),
+            model_state=self.model.apply_exact_step_filter(
+                state.model_state, dt=dt
+            ),
             param_aux=state.param_aux,
         )
 

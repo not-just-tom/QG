@@ -8,16 +8,18 @@ filepaths:
 # Select either regime here. The parameters below remain dimensional and are
 # converted to Rhines units by the model.
 zonostrophy:
-  regime: strongly_zonostrophic
+  regime: weakly_zonostrophic
   presets:
-    strongly_zonostrophic: # R_beta = 2 (k_Rh = 3, k_eps = 6); forcing resolved at nx=32
+    strongly_zonostrophic: # R_beta = 2 (k_Rh = 3, k_eps = 6, k_fr = 0.19); forcing resolved at nx=32
+      beta: 1e-11
       epsilon: 2.63e-11
       drag: 3.32e-8
       kmin: 7
       kmax: 8
-    weakly_zonostrophic: # R_beta = 0.5 (k_Rh = 3, k_eps = 1.5)
-      epsilon: 2.69e-8
-      drag: 3.40e-5
+    weakly_zonostrophic: # R_beta = 0.5 (k_fr = 2, k_Rh = 1/32, k_eps = 1/64)
+      beta: 1.085e-15
+      epsilon: 2.80e-10
+      drag: 3.54e-7
       kmin: 7
       kmax: 8
 
@@ -26,7 +28,7 @@ params:
   nx: 32
   hr_nx: 512
   Lx: 1000000
-  beta: 1e-11
+  beta: ${zonostrophy.presets.${zonostrophy.regime}.beta}
   n_jets: 3 # number of east-west jets (not the backward moving ones too)
   nz: 2
   Ld: 60000 # deformation radius
@@ -43,9 +45,9 @@ params:
 
 
 plotting:
-  nsteps: 20000
+  nsteps: 200
   dt: 2000
-  spinup: 100 # in eddy turnover times
+  spinup: 0 # in eddy turnover times
   cadence: 100
   validation_rollout: 20000
   plot: ['zonal', 'zero', 'pv_staircase', 'zonostrophy']

@@ -77,7 +77,9 @@ class Kernel(ABC):
         """Transform and de-alias a nonlinear physical-space product."""
         return self.dealias_spectral(self.real_to_spectral(field))
 
-    def apply_exact_step_filter(self, state: states.State) -> states.State:
+    def apply_exact_step_filter(
+        self, state: states.State, *, dt: float | None = None
+    ) -> states.State:
         """Apply optional exact post-step spectral damping.
 
         Disabled right now. 
@@ -114,7 +116,6 @@ class Kernel(ABC):
         # all deterministic steps added to tendency dqhdt, no stochastic forcing yet
         full_state = self._invert(full_state)
         full_state = self._do_advection(full_state)
-        full_state = self._do_friction(full_state)
         full_state = self._do_wind_forcing(full_state)
         return full_state
 
@@ -281,28 +282,9 @@ class Kernel(ABC):
         )
         return state.update(dqhdt=dqhdt)
 
-    def _do_friction(self, state: states.FullState) -> states.FullState:
-
-        def compute_friction(state):
-            dqhdt = jnp.concatenate(
-                [
-                    state.dqhdt[:-1],
-                    jnp.expand_dims(
-                        state.dqhdt[-1] + (self.drag * self._k2l2 * state.ph[-1]), 0
-                    ),
-                ],
-                axis=0,
-            )
-            return state.update(dqhdt=dqhdt)
-
-        return jax.lax.cond(
-            self.drag != 0,
-            compute_friction,
-            lambda state: state,
-            state,
-        )
-
-    def do_stochastic_forcing(self, forcing_key: jax.Array = None) -> jax.Array:
+    def do_stochastic_forcing(
+        self, forcing_key: jax.Array = None, *, dt: float | None = None
+    ) -> jax.Array:
         """Apply stochastic forcing.
 
         Annulus with inner and outer radii specified by Fourier mode number,
@@ -322,6 +304,7 @@ class Kernel(ABC):
         if forcing_key is None:
             raise ValueError("Forcing key must be provided for stochastic forcing.")
         
+        step_dt = self.dt if dt is None else dt
         mask = (self.Kmag >= self.kmin) & (self.Kmag <= self.kmax)
         mask = mask[None, ...] # broadcast to all layers
 
@@ -355,7 +338,7 @@ class Kernel(ABC):
             mask
             * jnp.sqrt(forcing_variance)[:, None, None]
             * noise_h
-            * jnp.sqrt(self.dt)
+            * jnp.sqrt(step_dt)
         )
 
         return forcing_qh
