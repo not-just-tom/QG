@@ -134,4 +134,12 @@ def nondimensionalise(params: dict) -> tuple[dict, RhinesScales]:
     scaled["kmax"] = 2.0 * math.pi * mode_max / scaled["Lx"]
     if "dt" in params:
         scaled["dt"] = float(params["dt"]) / time
+    # Hyperviscosity: e-folding time `hypervisc_tau` (s) at the high-res Nyquist
+    # wavenumber. Stored as a rate and reference wavenumber so the coarse model
+    # (built from these already-scaled values) gets the same physical operator.
+    hv_tau = float(params.get("hypervisc_tau", 0.0) or 0.0)
+    if hv_tau > 0:
+        n_grid = float(params.get("hr_nx", params["nx"]))
+        scaled["hv_rate"] = time / hv_tau
+        scaled["hv_k"] = math.pi * n_grid / scaled["Lx"]
     return scaled, RhinesScales(length, velocity, time)

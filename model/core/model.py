@@ -102,6 +102,12 @@ class QGM(Kernel):
         wvx = jnp.sqrt((self._KX * grid.dx) ** 2 + (self._KY * grid.dx) ** 2)
         exact_filter = jnp.exp(-self.filterfac * (wvx - cphi) ** 4)
         self._exact_step_filter = jnp.where(wvx <= cphi, 1.0, exact_filter)
+        # Hyperviscosity dq/dt = -hv_rate (K/hv_k)^(2n) q, integrated exactly
+        # post-step (n = hypervisc_order; n=2 is biharmonic, n=4 is del^8).
+        self.hv_order = int(params.get("hypervisc_order", 2))
+        self.hv_rate = float(params.get("hv_rate", 0.0))
+        self.hv_k = float(params.get("hv_k", 1.0))
+        self._hv_exponent = self.hv_rate * (self._Kmag / self.hv_k) ** (2 * self.hv_order)
 
     @property
     def length_scale(self):
@@ -197,10 +203,13 @@ class QGM(Kernel):
     def apply_exact_step_filter(
         self, state: states.State, *, dt: float | None = None
     ) -> states.State:
-        """Apply exact bottom drag and spectral damping after each step."""
+        """Apply exact bottom drag, hyperviscosity and spectral damping after each step."""
         step_dt = self.dt if dt is None else dt
         state = self.apply_drag(state, step_dt)
-        return state.update(qh=state.qh * jnp.expand_dims(self._exact_step_filter, 0))
+        damping = self._exact_step_filter
+        if self.hv_rate > 0:
+            damping = damping * jnp.exp(-self._hv_exponent * step_dt)
+        return state.update(qh=state.qh * jnp.expand_dims(damping, 0))
 
     def do_stochastic_forcing(
         self,

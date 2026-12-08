@@ -18,10 +18,10 @@ zonostrophy:
       kmax: 8
     # k_fr = nz * k_Rh * R_beta^-5: keep R_beta >~ 1.25 so friction arrest stays
     # below the forcing scale (R_beta = 1 puts it at mode ~6, 0.5 at ~192).
-    weakly_zonostrophic: # R_beta = 1.25 (k_Rh = 3, k_eps = 3.75, k_fr = 1.97)
+    weakly_zonostrophic: # R_beta = 1.3 (k_Rh = 3, k_eps = 3.9, k_fr = 1.62)
       beta: 1e-11
-      epsilon: 2.75e-10
-      drag: 3.47e-7
+      epsilon: 2.27e-10
+      drag: 2.86e-7
       kmin: 7
       kmax: 8
 
@@ -40,7 +40,10 @@ params:
   epsilon: ${zonostrophy.presets.${zonostrophy.regime}.epsilon}
   # multi-layer model parameters (only used if nz>1)
   Lz: 500 # depth of top layer. 
-  drag: ${zonostrophy.presets.${zonostrophy.regime}.drag} # Ekman drag coeff
+  drag: ${zonostrophy.presets.${zonostrophy.regime}.drag} # Ekman drag coeff (bottom layer only)
+  # Hyperviscosity -nu del^(2n) q, both layers, integrated exactly each step.
+  hypervisc_order: 2     # n: 2 = biharmonic, 4 = del^8 (more scale-selective)
+  hypervisc_tau: 21600   # e-folding time (s) at the hr_nx Nyquist wavenumber; 0 disables
   delta: 1 # ratio between top/bottom layer depth
   U1: 0.0
   U2: 0.0 # no shear 

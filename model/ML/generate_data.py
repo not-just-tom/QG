@@ -11,6 +11,39 @@ from zarr.codecs import BloscCodec
 
 logger = logging.getLogger(__name__)
 
+
+def _log_blowup(q_traj, lr_model, label):
+    """Log when a coarse trajectory went non-finite and the per-layer rms speed
+    and CFL beforehand: slow upper-layer growth means an energy runaway (physics),
+    O(1) speeds right up to the NaN mean a numerical instability."""
+    import model.core.states as states
+    q = np.asarray(q_traj)
+    finite = np.isfinite(q).reshape(q.shape[0], -1).all(axis=1)
+    if finite.all():
+        return
+    first_bad = int(np.argmin(finite))
+    if first_bad == 0:
+        logger.warning("%s: non-finite from the first low-res sample", label)
+        return
+    idx = sorted(set(
+        np.linspace(0, first_bad - 1, 6).astype(int).tolist()
+        + list(range(max(0, first_bad - 3), first_bad))
+    ))
+    parts = []
+    for t in idx:
+        qh = states._generic_rfftn(jnp.asarray(q[t]))
+        full = lr_model.get_full_state(states.State(qh=qh, _q_shape=q.shape[-2:]))
+        u, v = np.asarray(full.u), np.asarray(full.v)
+        rms = np.sqrt(np.mean(u**2 + v**2, axis=(-2, -1)))
+        cfl = float(np.max(np.abs(u) + np.abs(v)) * lr_model.dt / lr_model.dx)
+        parts.append(
+            f"t={t}: U=" + "/".join(f"{x:.3g}" for x in rms) + f" CFL={cfl:.2g}"
+        )
+    logger.warning(
+        "%s: first non-finite at low-res step %d/%d. Layer rms speed (top/bottom), "
+        "coarse CFL: %s", label, first_bad, q.shape[0], "; ".join(parts),
+    )
+
 def generate_train_data(cfg, params, tau_eddy, timing_metadata, hr_model, lr_model, hr_dir):
     '''Generate zarr training data from the high-res `hr_model` and coarsen
     on-the-fly using `lr_model` as the low-resolution physics template, and lower res dt.
@@ -144,6 +177,7 @@ def generate_train_data(cfg, params, tau_eddy, timing_metadata, hr_model, lr_mod
 
             if not np.all(np.isfinite(q_traj)):
                 logger.warning(f"NaN detected in trajectory {n_generated+i}")
+                _log_blowup(q_traj, lr_model, f"trajectory {n_generated+i}")
                 failed_runs += 1
                 continue
 
@@ -221,6 +255,7 @@ def _generate_validation_trajectory(cfg, params, tau_eddy, hr_model, lr_model, i
     logger.info("Spun up validation initial state for %d high-res steps", spinup_steps)
     trajectory = jax.device_get(generate_trajectory(init_state, validation_rollout))
     if not np.all(np.isfinite(trajectory)):
+        _log_blowup(trajectory, lr_model, "validation trajectory")
         raise ValueError("Generated validation trajectory contains non-finite values")
     return np.asarray(trajectory, dtype=np.float32)
 
