@@ -137,8 +137,12 @@ def nondimensionalise(params: dict) -> tuple[dict, RhinesScales]:
     # Hyperviscosity: e-folding time `hypervisc_tau` (s) at the high-res Nyquist
     # wavenumber. Stored as a rate and reference wavenumber so the coarse model
     # (built from these already-scaled values) gets the same physical operator.
+    # Disabled when tau <= 0 or order <= 0 (order 0 would otherwise be a
+    # uniform linear damping of every mode, not a hyperviscosity).
     hv_tau = float(params.get("hypervisc_tau", 0.0) or 0.0)
-    if hv_tau > 0:
+    hv_order = int(params.get("hypervisc_order", 2) or 0)
+    scaled.pop("hv_rate", None)
+    if hv_tau > 0 and hv_order > 0:
         n_grid = float(params.get("hr_nx", params["nx"]))
         scaled["hv_rate"] = time / hv_tau
         scaled["hv_k"] = math.pi * n_grid / scaled["Lx"]
