@@ -35,6 +35,7 @@ from model.ML.train import (
 from model.ML.architectures.build_model import build_closure
 from model.ML.utils.dataloading import checkpointer, load_forced_model
 from model.utils.plotting import Plotter
+from model.utils.diagnostics import rollout_correlation
 from model.utils.config import Config
 from model.core.steppers import SteppedModel, AB3Stepper, CNABStepper
 from model.core.model import QGM
@@ -277,8 +278,9 @@ def rollout_model(model_info, validation_trajs, n_trajs=5):
     )
     def run_zero_rollouts():
         residuals = []
+        pred_qh_values = []
         for traj in eval_trajs:
-            zero_residual, _, _, _ = rollout_traj_errors(
+            zero_residual, _, _, zero_pred_qh = rollout_traj_errors(
                 traj,
                 zero_forced_model,
                 template_state,
@@ -287,11 +289,12 @@ def rollout_model(model_info, validation_trajs, n_trajs=5):
                 dt,
             )
             residuals.append(zero_residual)
-        return jnp.stack(residuals, axis=0)
+            pred_qh_values.append(zero_pred_qh)
+        return jnp.stack(residuals, axis=0), jnp.stack(pred_qh_values, axis=0)
 
     (
         zero_rollout_elapsed,
-        zero_residuals,
+        (zero_residuals, zero_pred_qh),
         zero_rollout_timing_samples,
     ) = benchmark_jax_call(run_zero_rollouts)
     zero_rollout_prediction_seconds = zero_rollout_elapsed / len(eval_trajs)
@@ -313,10 +316,21 @@ def rollout_model(model_info, validation_trajs, n_trajs=5):
     print(f"  Avg Max CFL: {avg_cfl:.6f}")
     
     # Convert predictions back to physical space for plotting
-    pred = jax.vmap(lambda x: jnp.fft.irfftn(x, axes=(-2, -1), norm='ortho', s=eval_trajs.shape[-2:]))(
-        all_pred_qh
+    to_physical = jax.vmap(
+        lambda x: jnp.fft.irfftn(x, axes=(-2, -1), norm='ortho', s=eval_trajs.shape[-2:])
     )
-    
+    pred = to_physical(all_pred_qh)
+    zero_pred = to_physical(zero_pred_qh)
+
+    # Ross et al. (2023) correlation scorer against the truth states the
+    # rollouts are compared with (step 0 is the shared initial condition).
+    truth_states = np.asarray(eval_trajs[:, 1:])
+    correlation_rollout, correlation = rollout_correlation(np.asarray(pred), truth_states)
+    zero_correlation_rollout, zero_correlation = rollout_correlation(
+        np.asarray(zero_pred), truth_states
+    )
+    print(f"  Correlation: {correlation:.4f} (zero closure: {zero_correlation:.4f})")
+
     return {
         "residuals": np.array(all_residuals),
         "pred_qh": np.array(all_pred_qh),
@@ -327,6 +341,11 @@ def rollout_model(model_info, validation_trajs, n_trajs=5):
         "mse_loss": float(mse_loss),
         "mae_loss": float(mae_loss),
         "validation_loss": float(mae_loss),
+        "validation_mae": float(mae_loss),
+        "validation_correlation": correlation,
+        "validation_correlation_rollout": correlation_rollout,
+        "zero_validation_correlation": zero_correlation,
+        "zero_validation_correlation_rollout": zero_correlation_rollout,
         "validation_loss_rollout": np.asarray(per_step_mae),
         "validation_mae_rollout": np.asarray(per_step_mae),
         "zero_validation_mae": float(jnp.mean(jnp.abs(zero_residuals))),
@@ -419,8 +438,9 @@ def compare_models(folder_dir, validation_data_path, output_dir, n_trajs=5):
         "plot": [
             "pareto_validation",
             "pareto_rollout_accuracy",
-            "multi_model_comparison",
-            "multi_model_loss",
+            "correlation_rollout",
+            "ke_comparison",
+            "multi_loss",
         ],
     }
     cfg = Config(cfg_dict)
@@ -438,6 +458,8 @@ def compare_models(folder_dir, validation_data_path, output_dir, n_trajs=5):
             "mse_loss": result["mse_loss"],
             "mae_loss": result["mae_loss"],
             "avg_cfl": result["avg_cfl"],
+            "correlation": result["validation_correlation"],
+            "zero_correlation": result["zero_validation_correlation"],
             "rollout_prediction_seconds": result["rollout_prediction_seconds"],
             "rollout_prediction_seconds_samples": result[
                 "rollout_prediction_seconds_samples"

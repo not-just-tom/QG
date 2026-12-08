@@ -89,6 +89,116 @@ def _get_reference_wavenumbers(trajs, grid):
     return model.beta, model.kmin, model.kmax, 1.0 / model.Ld, model.nz
 
 
+def rollout_correlation(pred, truth):
+    """Pearson correlation between predicted and true rollout states.
+
+    Follows the correlation scorer of Ross et al. (2023, "Benchmarking of
+    machine learning ocean subgrid parameterizations in an idealized model"),
+    which applies ``xr.corr(truth, pred)`` separately to each layer. The
+    per-step score correlates over samples and space (their
+    ``temporal_correlation``); the overall score also pools time (their
+    ``correlation``). Both are then averaged over layers.
+
+    Args:
+        pred, truth: Arrays shaped ``(..., nt, nz, ny, nx)``; any leading
+            dimensions (e.g. trajectories) are pooled as samples.
+
+    Returns:
+        ``(per_step, overall)``: a ``(nt,)`` array and a float. Steps whose
+        fields are non-finite or have zero variance give NaN.
+    """
+    pred = np.asarray(pred, dtype=np.float64)
+    truth = np.asarray(truth, dtype=np.float64)
+    if pred.shape != truth.shape:
+        raise ValueError(
+            f"Prediction shape {pred.shape} does not match truth shape {truth.shape}"
+        )
+    if pred.ndim < 4:
+        raise ValueError("Rollout correlation needs arrays shaped (..., nt, nz, ny, nx)")
+    nt, nz = pred.shape[-4], pred.shape[-3]
+    pred = pred.reshape(-1, nt, nz, pred.shape[-2] * pred.shape[-1])
+    truth = truth.reshape(-1, nt, nz, truth.shape[-2] * truth.shape[-1])
+
+    def pearson(axes):
+        p = pred - pred.mean(axis=axes, keepdims=True)
+        t = truth - truth.mean(axis=axes, keepdims=True)
+        covariance = (p * t).sum(axis=axes)
+        scale = np.sqrt((p * p).sum(axis=axes) * (t * t).sum(axis=axes))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(scale > 0, covariance / scale, np.nan)
+
+    per_step = pearson((0, 3)).mean(axis=-1)
+    overall = float(pearson((0, 1, 3)).mean())
+    return per_step, overall
+
+
+# Filled markers only; "*" is reserved for the high-resolution reference.
+_ARCHITECTURE_MARKERS = ["o", "s", "^", "D", "v", "P", "X", "<", ">", "h", "p", "8"]
+
+
+def _architecture_styles(results):
+    """Give every architecture type its own colour and marker.
+
+    Returns ``{model_name: (architecture, colour, marker, variant_label)}``.
+    The variant label is the model name minus its architecture prefix (e.g.
+    the sweep settings), or "" when the name is just the architecture.
+    """
+    architectures = []
+    for model_name, result in results.items():
+        architecture = str(result.get("model_type") or model_name)
+        if architecture not in architectures:
+            architectures.append(architecture)
+    styles = {}
+    for model_name, result in results.items():
+        architecture = str(result.get("model_type") or model_name)
+        index = architectures.index(architecture)
+        variant = (
+            model_name[len(architecture):].strip(" _-")
+            if model_name.startswith(architecture)
+            else model_name
+        )
+        styles[model_name] = (
+            architecture,
+            f"C{index % 10}",
+            _ARCHITECTURE_MARKERS[index % len(_ARCHITECTURE_MARKERS)],
+            variant,
+        )
+    return styles
+
+
+def _scatter_by_architecture(ax, xs, ys, model_names, styles):
+    """Scatter models with one legend entry per architecture, labelling variants."""
+    by_architecture = {}
+    for x, y, model_name in zip(xs, ys, model_names):
+        architecture, colour, marker, variant = styles[model_name]
+        by_architecture.setdefault(architecture, (colour, marker, []))[2].append(
+            (x, y, variant)
+        )
+    for architecture, (colour, marker, members) in by_architecture.items():
+        ax.scatter(
+            [x for x, _, _ in members],
+            [y for _, y, _ in members],
+            s=80,
+            alpha=0.85,
+            color=colour,
+            marker=marker,
+            edgecolors="black",
+            linewidths=0.5,
+            label=f"{architecture} ({len(members)})" if len(members) > 1 else architecture,
+            zorder=3,
+        )
+        for x, y, variant in members:
+            if variant:
+                ax.annotate(
+                    variant,
+                    (x, y),
+                    xytext=(5, 5),
+                    textcoords="offset points",
+                    fontsize=7,
+                    color=colour,
+                )
+
+
 # ============================================================
 # Base class
 # ============================================================
@@ -1909,6 +2019,76 @@ class MultiModelLossRolloutDiagnostic(Diagnostic):
         plt.close(fig)
 
 
+class MultiModelCorrelationRolloutDiagnostic(Diagnostic):
+    """Per-step PV correlation with truth (Ross et al. 2023 correlation scorer)."""
+    name = "correlation_rollout"
+    output = "png"
+
+    @staticmethod
+    def _check(values, reference, label):
+        values = np.asarray(values, dtype=float)
+        if values.ndim != 1 or values.size == 0:
+            raise ValueError(f"{label} has no per-step correlation")
+        if reference is not None and values.size != reference.size:
+            raise ValueError(f"{label} per-step correlation length does not match")
+        return values
+
+    def run(self, trajs, out_path, cadence):
+        model_names = trajs.get("model_names", [])
+        curves = []
+        if model_names:
+            results = trajs.get("model_results", {})
+            zero_reference = None
+            for model_name in model_names:
+                result = results.get(model_name)
+                if result is None:
+                    raise ValueError(
+                        f"Missing comparison results for model {model_name!r}"
+                    )
+                corr = self._check(
+                    result.get("validation_correlation_rollout"), None, model_name
+                )
+                curves.append((corr, model_name, "-"))
+                zero_corr = result.get("zero_validation_correlation_rollout")
+                if zero_corr is not None and zero_reference is None:
+                    zero_reference = self._check(zero_corr, corr, "zero model")
+            if zero_reference is not None:
+                curves.append((zero_reference, "zero (physics only)", "--"))
+        else:
+            corr = trajs.get("correlation_rollout")
+            if corr is None:
+                print("No per-step rollout correlation available")
+                return
+            corr = self._check(corr, None, "model")
+            curves.append((corr, "model", "-"))
+            zero_corr = trajs.get("zero_correlation_rollout")
+            if zero_corr is not None:
+                curves.append(
+                    (self._check(zero_corr, corr, "zero model"), "zero (physics only)", "--")
+                )
+
+        fig, ax = plt.subplots(figsize=(9, 5))
+        for values, label, linestyle in curves:
+            kwargs = {"color": "black"} if linestyle == "--" else {}
+            ax.plot(
+                np.arange(1, values.size + 1),
+                values,
+                linestyle=linestyle,
+                label=label,
+                **kwargs,
+            )
+        ax.axhline(1.0, color="k", linestyle=":", alpha=0.4)
+        ax.set_xlabel("Validation rollout step")
+        ax.set_ylabel("PV correlation with truth")
+        ax.set_title("Per-step rollout correlation (layer-mean Pearson r)")
+        ax.set_ylim(top=1.02)
+        ax.grid(True, alpha=0.3)
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(out_path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+
+
 class ParetoValidationDiagnostic(Diagnostic):
     name = "pareto_validation"
     output = "png"
@@ -1990,16 +2170,9 @@ class ParetoValidationDiagnostic(Diagnostic):
         xs = np.asarray(xs)
         ys = np.asarray(ys)
 
-        ax.scatter(xs, ys, s=80, alpha=0.8)
-
-        for x, y, label in zip(xs, ys, labels):
-            ax.annotate(
-                label,
-                (x, y),
-                xytext=(5, 5),
-                textcoords="offset points",
-                fontsize=8,
-            )
+        _scatter_by_architecture(
+            ax, xs, ys, labels, _architecture_styles(results)
+        )
 
         pareto_indices = [
             i for i in range(len(xs))
@@ -2018,6 +2191,8 @@ class ParetoValidationDiagnostic(Diagnostic):
             ys[pareto_indices],
             "--",
             linewidth=2,
+            color="0.35",
+            zorder=2,
             label="Pareto Front",
         )
 
@@ -2041,7 +2216,11 @@ class ParetoValidationDiagnostic(Diagnostic):
 
 
 class ParetoRolloutAccuracyDiagnostic(Diagnostic):
-    """Compare rollout latency against accuracy relative to zero and HR references."""
+    """Compare rollout latency against rollout correlation with truth.
+
+    Uses the Ross et al. (2023) correlation scorer; the high-resolution
+    reference sits at r = 1 and the zero closure is drawn as a baseline.
+    """
     name = "pareto_rollout_accuracy"
     output = "png"
 
@@ -2060,13 +2239,13 @@ class ParetoRolloutAccuracyDiagnostic(Diagnostic):
             ),
             None,
         )
-        zero_error_reference = float(
-            zero_result["validation_mae"]
-            if zero_result is not None
-            else next(iter(results.values()))["zero_validation_mae"]
+        zero_correlation_reference = float(
+            next(iter(results.values()))["zero_validation_correlation"]
         )
         if zero_result is not None and not np.isclose(
-            zero_error_reference, float(zero_result["zero_validation_mae"])
+            float(zero_result["validation_correlation"]),
+            zero_correlation_reference,
+            equal_nan=True,
         ):
             raise ValueError(
                 "The explicit zero model does not match the physics-only zero rollout"
@@ -2085,28 +2264,24 @@ class ParetoRolloutAccuracyDiagnostic(Diagnostic):
         high_resolution_seconds = float(np.mean(high_resolution_times))
         for model_name, result in results.items():
             rollout_seconds = float(result["rollout_prediction_seconds"])
-            accuracy_error = float(result["validation_mae"])
-            zero_error = float(result["zero_validation_mae"])
-            if (
-                not np.isfinite(rollout_seconds)
-                or rollout_seconds <= 0
-                or not np.isfinite(accuracy_error)
-                or accuracy_error < 0
-                or not np.isfinite(zero_error)
-                or zero_error < 0
+            correlation = float(result["validation_correlation"])
+            zero_correlation = float(result["zero_validation_correlation"])
+            if not np.isfinite(rollout_seconds) or rollout_seconds <= 0:
+                raise ValueError(
+                    f"Model {model_name!r} has an invalid rollout time"
+                )
+            if not np.isfinite(correlation):
+                raise ValueError(
+                    f"Model {model_name!r} has a non-finite rollout correlation "
+                    "(the rollout probably blew up)"
+                )
+            if not np.isclose(
+                zero_correlation, zero_correlation_reference, equal_nan=True
             ):
                 raise ValueError(
-                    f"Model {model_name!r} has invalid rollout time or validation MAE"
+                    "Models must use the same zero-model correlation baseline"
                 )
-            if not np.isclose(zero_error, zero_error_reference):
-                raise ValueError(
-                    "Models must use the same zero-model accuracy baseline"
-                )
-            if zero_error_reference > 0:
-                accuracy_score = 1.0 - accuracy_error / zero_error_reference
-            else:
-                accuracy_score = 1.0 if accuracy_error == 0 else 0.0
-            points.append((rollout_seconds, accuracy_score, model_name))
+            points.append((rollout_seconds, correlation, model_name))
         points.append(
             (high_resolution_seconds, 1.0, "High-resolution truth reference")
         )
@@ -2122,11 +2297,12 @@ class ParetoRolloutAccuracyDiagnostic(Diagnostic):
         regular_indices = [
             i for i in range(len(points)) if i != high_resolution_index
         ]
-        ax.scatter(
+        _scatter_by_architecture(
+            ax,
             times[regular_indices],
             accuracy_scores[regular_indices],
-            s=80,
-            alpha=0.8,
+            [points[i][2] for i in regular_indices],
+            _architecture_styles(results),
         )
         ax.scatter(
             [times[high_resolution_index]],
@@ -2138,16 +2314,6 @@ class ParetoRolloutAccuracyDiagnostic(Diagnostic):
             zorder=3,
         )
 
-        for rollout_seconds, accuracy_score, model_name in points:
-            if model_name == "High-resolution truth reference":
-                continue
-            ax.annotate(
-                model_name,
-                (rollout_seconds, accuracy_score),
-                xytext=(5, 5),
-                textcoords="offset points",
-                fontsize=8,
-            )
 
         pareto_indices = [
             i for i in range(len(points))
@@ -2169,12 +2335,21 @@ class ParetoRolloutAccuracyDiagnostic(Diagnostic):
             accuracy_scores[pareto_indices],
             "--",
             linewidth=2,
+            color="0.35",
+            zorder=2,
             label="Pareto Front",
         )
+        if np.isfinite(zero_correlation_reference):
+            ax.axhline(
+                zero_correlation_reference,
+                color="gray",
+                linestyle=":",
+                label="Zero closure (physics only)",
+            )
         ax.set_xscale("log")
         ax.set_xlabel("Mean rollout prediction time (seconds / trajectory)")
-        ax.set_ylabel("Accuracy improvement over zero-model MAE")
-        ax.set_title("Pareto Comparison: Rollout Latency vs Relative Accuracy")
+        ax.set_ylabel("Rollout PV correlation with truth")
+        ax.set_title("Pareto Comparison: Rollout Latency vs Correlation")
         ax.grid(True, which="both", alpha=0.3)
         ax.legend()
         fig.tight_layout()
@@ -2529,6 +2704,7 @@ _REGISTRY = {
     "ke_comparison": MultiModelComparisonDiagnostic,
     "multi_loss": MultiModelLossDiagnostic,
     "loss_rollout": MultiModelLossRolloutDiagnostic,
+    "correlation_rollout": MultiModelCorrelationRolloutDiagnostic,
     "pv_rollout": MultiModelPVRolloutDiagnostic,
     "pv_final_snapshot": MultiModelPVFinalSnapshotDiagnostic,
     "pareto_validation": ParetoValidationDiagnostic,

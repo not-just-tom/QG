@@ -59,6 +59,7 @@ from model.ML.generate_data import generate_train_data, generate_validation, ext
 from model.ML.utils.dataloading import find_existing_closure, find_existing_data, ZarrDataLoader, checkpointer, prefetch_generator
 from model.utils.logging import configure_logging
 from model.utils.plotting import find_output_dir, gif_that, Plotter
+from model.utils.diagnostics import rollout_correlation
 from model.core.steppers import SteppedModel, AB3Stepper, CNABStepper
 from model.core.model import QGM
 from model.core.scales import zonostrophy_diagnostics
@@ -840,9 +841,17 @@ def run(cfg):
         )
     )
     zero_validation_mae = float(jnp.mean(jnp.abs(zero_rollout_residuals)))
+    validation_correlation_rollout, validation_correlation = rollout_correlation(
+        prediction[:n_common], truth[:n_common]
+    )
+    zero_validation_correlation_rollout, zero_validation_correlation = (
+        rollout_correlation(np.asarray(zero_prediction), truth[:n_common])
+    )
     loss_name = cfg["architectures"][model_type]["loss"]
     trajectories["loss_rollout"] = validation_loss_rollout
     trajectories["zero_loss_rollout"] = zero_validation_loss_rollout
+    trajectories["correlation_rollout"] = validation_correlation_rollout
+    trajectories["zero_correlation_rollout"] = zero_validation_correlation_rollout
     trajectories["loss_name"] = loss_name
     comparison_result = {
         "model_type": model_type,
@@ -855,6 +864,10 @@ def run(cfg):
         "zero_validation_loss_rollout": zero_validation_loss_rollout,
         "zero_validation_mae": zero_validation_mae,
         "zero_validation_mae_rollout": zero_validation_mae_rollout,
+        "validation_correlation": validation_correlation,
+        "validation_correlation_rollout": validation_correlation_rollout,
+        "zero_validation_correlation": zero_validation_correlation,
+        "zero_validation_correlation_rollout": zero_validation_correlation_rollout,
         "zero_rollout_prediction_seconds": validation_results[
             "zero_rollout_prediction_seconds"
         ],
@@ -997,7 +1010,9 @@ def main():
                 if isinstance(run_result, dict) and os.environ.get('HPC_RUN', '0') != '1':
                     label = model_type
                     if len(lists) > 0:
-                        label = f"{model_type} {dict(zip(sweep_keys, combo))}"
+                        label = f"{model_type} " + ", ".join(
+                            f"{k}={v}" for k, v in zip(sweep_keys, combo)
+                        )
                     comparison_results[label] = run_result
 
                 if os.environ.get('HPC_RUN', '0') == '1':
@@ -1018,9 +1033,10 @@ def main():
                 for i, r in enumerate(filtered[:5], 1):
                     print(f"{i}. mse={r['mse']:.6E} -> {r['combo']} -> outdir={r['out_dir']}")
 
+    # Compare whenever there is more than one trained model, including several
+    # sweep variants of a single architecture type.
     if (
-        len(model_types) > 1
-        and len(comparison_results) > 1
+        len(comparison_results) > 1
         and not args.dry_run
         and not args.generate_only
         and os.environ.get('HPC_RUN', '0') != '1'
@@ -1047,6 +1063,7 @@ def main():
             "ke_comparison",
             "multi_loss",
             "loss_rollout",
+            "correlation_rollout",
             "pv_rollout",
             "pv_final_snapshot",
             "pareto_validation",
