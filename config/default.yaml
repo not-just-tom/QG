@@ -10,29 +10,20 @@ filepaths:
 zonostrophy:
   regime: weakly_zonostrophic
   presets:
-    # Two jets: k_Rh = 2 modes. Both regimes share beta and U = sqrt(eps/drag)
-    # = 0.0281 m/s (same dt/CFL as before); only eps and drag differ.
-    # Forcing at modes 9-10: highest band below the nx=32 step-filter cutoff (~10.4).
-    # Scale ordering (modes): k_fr < k_Rh < k_eps < k_f -> inverse cascade from
-    # k_f up to the jets, enstrophy cascade from k_f down to the grid.
-    # Generated with model.core.scales.zonostrophy_preset. To recalibrate from a
-    # measured R_beta: multiply eps AND drag by f = (R_measured/R_target)^5.
-    strongly_zonostrophic: # R_beta = 2.5 (k_Rh = 2, k_eps = 5, k_fr = 0.04, k_f = 9.5)
-      beta: 4.444e-12
-      epsilon: 5.74e-12
-      drag: 7.24e-9
-      kmin: 9
-      kmax: 10
-    # Weak regime targets formula R_beta = 0.96 because bottom-only drag left the
-    # measured U ~1.6x the formula's, so measured R_beta came out ~1.25x higher
-    # (1.63 vs 1.3 in an earlier run). Expected measured R_beta ~1.2,
-    # k_eps = 1.9, k_fr ~3 (5 by formula), k_f = 9.5.
-    weakly_zonostrophic: # measured R_beta ~1.2
-      beta: 4.444e-12
-      epsilon: 6.98e-10
-      drag: 8.81e-7
-      kmin: 9
-      kmax: 10
+    strongly_zonostrophic: # R_beta = 2 (k_Rh = 3, k_eps = 6, k_fr = 0.19); forcing resolved at nx=32
+      beta: 1e-11
+      epsilon: 2.63e-11
+      drag: 3.32e-8
+      kmin: 7
+      kmax: 8
+    # k_fr = nz * k_Rh * R_beta^-5: keep R_beta >~ 1.25 so friction arrest stays
+    # below the forcing scale (R_beta = 1 puts it at mode ~6, 0.5 at ~192).
+    weakly_zonostrophic: # R_beta = 1.3 (k_Rh = 3, k_eps = 3.9, k_fr = 1.62)
+      beta: 1e-11
+      epsilon: 2.27e-10
+      drag: 2.86e-7
+      kmin: 7
+      kmax: 8
 
 params: 
   seed: 42
@@ -42,7 +33,7 @@ params:
   beta: ${zonostrophy.presets.${zonostrophy.regime}.beta}
   n_jets: 2 # number of east-west jets (not the backward moving ones too)
   nz: 2
-  Ld: 15000 # deformation radius
+  Ld: 20000 # deformation radius
   # Stochastic forcing parameters
   kmin: ${zonostrophy.presets.${zonostrophy.regime}.kmin} # forcing-mode bounds
   kmax: ${zonostrophy.presets.${zonostrophy.regime}.kmax}
@@ -52,14 +43,14 @@ params:
   drag: ${zonostrophy.presets.${zonostrophy.regime}.drag} # Ekman drag coeff (bottom layer only)
   # Hyperviscosity -nu del^(2n) q, both layers, integrated exactly each step.
   hypervisc_order: 2     # n: 2 = biharmonic, 4 = del^8 (more scale-selective); 0 disables
-  hypervisc_tau: 0   # e-folding time (s) at the hr_nx Nyquist wavenumber; 0 disables
+  hypervisc_tau: 21600   # e-folding time (s) at the hr_nx Nyquist wavenumber; 0 disables
   delta: 1 # ratio between top/bottom layer depth
   U1: 0.0
   U2: 0.0 # no shear 
 
 
 plotting:
-  nsteps: 20000
+  nsteps: 200000
   dt: 2000
   spinup: 200 # in eddy turnover times
   cadence: 100
@@ -69,7 +60,7 @@ plotting:
   cfl: 0.5
 
 ml:
-  enabled: false # filesystem sorts into model_type anyway; better to use zero if not enabled for clarity
+  enabled: true # filesystem sorts into model_type anyway; better to use zero if not enabled for clarity
   model_type: cnn # can be a list
   optimiser: AdamW
   device: 'cpu' # 'cpu' or 'gpu' <-- gotta be careful here w cuda supported jaxlib. 

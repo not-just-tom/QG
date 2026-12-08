@@ -105,7 +105,7 @@ class QGM(Kernel):
         # Hyperviscosity dq/dt = -hv_rate (K/hv_k)^(2n) q, integrated exactly
         # post-step (n = hypervisc_order; n=2 is biharmonic, n=4 is del^8).
         self.hv_order = int(params.get("hypervisc_order", 2))
-        self.hv_rate = float(params.get("hv_rate", 0.0)) if self.hv_order > 0 else 0.0
+        self.hv_rate = float(params.get("hv_rate", 0.0))
         self.hv_k = float(params.get("hv_k", 1.0))
         self._hv_exponent = self.hv_rate * (self._Kmag / self.hv_k) ** (2 * self.hv_order)
 
