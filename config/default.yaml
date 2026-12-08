@@ -45,9 +45,9 @@ params:
 
 
 plotting:
-  nsteps: 200
+  nsteps: 200000
   dt: 2000
-  spinup: 0 # in eddy turnover times
+  spinup: 200 # in eddy turnover times
   cadence: 100
   validation_rollout: 20000
   plot: ['zonal', 'zero', 'pv_staircase', 'zonostrophy']
