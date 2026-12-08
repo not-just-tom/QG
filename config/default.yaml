@@ -10,20 +10,24 @@ filepaths:
 zonostrophy:
   regime: weakly_zonostrophic
   presets:
-    strongly_zonostrophic: # R_beta = 2 (k_Rh = 3, k_eps = 6, k_fr = 0.19); forcing resolved at nx=32
+    # Forcing at modes 9-10: highest band below the nx=32 step-filter cutoff (~10.4).
+    strongly_zonostrophic: # R_beta = 2 (k_Rh = 3, k_eps = 6, k_fr = 0.19)
       beta: 1e-11
       epsilon: 2.63e-11
       drag: 3.32e-8
-      kmin: 7
-      kmax: 8
-    # k_fr = nz * k_Rh * R_beta^-5: keep R_beta >~ 1.25 so friction arrest stays
-    # below the forcing scale (R_beta = 1 puts it at mode ~6, 0.5 at ~192).
-    weakly_zonostrophic: # R_beta = 1.3 (k_Rh = 3, k_eps = 3.9, k_fr = 1.62)
+      kmin: 9
+      kmax: 10
+    # k_fr = nz * k_Rh * R_beta^-5 (friction-arrest scale must stay below forcing).
+    # Calibrated from measurement: eps=2.27e-10, drag=2.86e-7 gave measured
+    # R_beta = 1.63 (Ld=20km, forcing 7-8). Scaling eps and drag together by f
+    # keeps U (and the 3-jet scale) fixed and gives R_beta -> R_beta * f^(-1/5);
+    # f = (1.63/1.3)^5 = 3.10.
+    weakly_zonostrophic: # target measured R_beta ~1.3
       beta: 1e-11
-      epsilon: 2.27e-10
-      drag: 2.86e-7
-      kmin: 7
-      kmax: 8
+      epsilon: 7.03e-10
+      drag: 8.86e-7
+      kmin: 9
+      kmax: 10
 
 params: 
   seed: 42
@@ -31,7 +35,7 @@ params:
   hr_nx: 512
   Lx: 1000000
   beta: ${zonostrophy.presets.${zonostrophy.regime}.beta}
-  n_jets: 2 # number of east-west jets (not the backward moving ones too)
+  n_jets: 3 # number of east-west jets (not the backward moving ones too)
   nz: 2
   Ld: 20000 # deformation radius
   # Stochastic forcing parameters
