@@ -33,7 +33,7 @@ params:
   beta: ${zonostrophy.presets.${zonostrophy.regime}.beta}
   n_jets: 2 # number of east-west jets (not the backward moving ones too)
   nz: 2
-  Ld: 20000 # deformation radius
+  Ld: 5000 # deformation radius
   # Stochastic forcing parameters
   kmin: ${zonostrophy.presets.${zonostrophy.regime}.kmin} # forcing-mode bounds
   kmax: ${zonostrophy.presets.${zonostrophy.regime}.kmax}
@@ -50,7 +50,7 @@ params:
 
 
 plotting:
-  nsteps: 200000
+  nsteps: 20000
   dt: 2000
   spinup: 200 # in eddy turnover times
   cadence: 100
