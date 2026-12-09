@@ -11,23 +11,23 @@ zonostrophy:
   regime: weakly_zonostrophic
   presets:
     strongly_zonostrophic: # R_beta = 3 (k_Rh = 3, k_eps = 9, k_fr = 0.025)
-      epsilon: 3.46e-12
-      drag: 4.37e-9
+      epsilon: 4.56e-13
+      drag: 2.91e-9
       kmin: 7
       kmax: 8
     weakly_zonostrophic: # R_beta = 1.5 (k_Rh = 3, k_eps = 4.5, k_fr = 0.79)
-      epsilon: 1.11e-10
-      drag: 1.40e-7
+      epsilon: 1.46e-11
+      drag: 9.33e-8
       kmin: 7
       kmax: 8
 
 params: 
   seed: 42
-  nx: 64
+  nx: 32
   hr_nx: 512
   Lx: 1000000
   beta: 1e-11
-  n_jets: 2 # number of east-west jets (not the backward moving ones too)
+  n_jets: 3 # number of east-west jets (not the backward moving ones too)
   nz: 2
   Ld: 3000 # deformation radius
   # Stochastic forcing parameters
