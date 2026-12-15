@@ -3,7 +3,6 @@ import jax
 import functools
 import equinox as eqx
 import importlib
-import statistics
 import time
 import model.ML.architectures.build_model
 import model.ML.utils.dataloading
@@ -12,25 +11,17 @@ importlib.reload(model.ML.utils.dataloading)
 from model.ML.utils.dataloading import load_forced_model
 
 
-ROLLOUT_TIMING_REPEATS = 3
+def benchmark_jax_call(call, *args):
+    """Time one run of a JAX workload, compiling it beforehand so that
+    compilation is not counted.
 
-
-def benchmark_jax_call(call, repeats=ROLLOUT_TIMING_REPEATS):
-    """Warm up a JAX workload, then return its median synchronized runtime."""
-    if repeats <= 0:
-        raise ValueError("repeats must be positive")
-
-    result = call()
-    jax.block_until_ready(result)
-
-    samples = []
-    for _ in range(repeats):
-        start = time.perf_counter()
-        result = call()
-        jax.block_until_ready(result)
-        samples.append(time.perf_counter() - start)
-
-    return statistics.median(samples), result, tuple(samples)
+    Returns ``(seconds, result, samples)``.
+    """
+    compiled = jax.jit(call).lower(*args).compile()
+    start = time.perf_counter()
+    result = jax.block_until_ready(compiled(*args))
+    elapsed = time.perf_counter() - start
+    return elapsed, result, (elapsed,)
 
 
 def rollout_traj_errors(
@@ -83,7 +74,7 @@ def rollout_traj_errors(
 
 
 def time_model_rollout(stepped_model, key, n_steps, **init_kwargs):
-    """Measure median synchronized model-stepping time for a fixed number of steps."""
+    """Measure synchronized model-stepping time for a fixed number of steps."""
     if n_steps <= 0:
         raise ValueError("n_steps must be positive")
 
@@ -93,11 +84,11 @@ def time_model_rollout(stepped_model, key, n_steps, **init_kwargs):
         next_state = stepped_model.step_model(state)
         return next_state, None
 
-    def run_rollout():
+    def run_rollout(initial_state):
         final_state, _ = jax.lax.scan(step, initial_state, None, length=n_steps)
         return final_state.state.qh
 
-    elapsed, _, _ = benchmark_jax_call(run_rollout)
+    elapsed, _, _ = benchmark_jax_call(run_rollout, initial_state)
     return elapsed
 
 
@@ -344,7 +335,11 @@ def make_validation_epoch(lr_model, dt, init_key, closure_scale=0.1):
     SGS diagnostics and target SGS computation.
     """
 
-    def _validation_epoch(truth_traj, cfg, closure):
+    def _validation_epoch(truth_traj, cfg, closure, extra_members=()):
+        """Validate on `truth_traj`. `extra_members` holds further
+        (trajectory, init_key) pairs that are only rolled out, for ensemble
+        statistics; they use the same normalisation as `truth_traj`.
+        """
 
         truth_traj = jnp.asarray(truth_traj)
         nsteps_cfg = int(
@@ -362,46 +357,62 @@ def make_validation_epoch(lr_model, dt, init_key, closure_scale=0.1):
 
         template_state = lr_model.initialise(init_key)
 
-        init_qh = jnp.fft.rfftn(
-            truth_traj[0],
-            axes=(-2, -1),
-            norm='ortho'
-        ).astype(template_state.qh.dtype)
+        def _initial_stepper_state(stepped_model, params, q0, forcing_key):
+            qh = jnp.fft.rfftn(
+                q0,
+                axes=(-2, -1),
+                norm='ortho'
+            ).astype(template_state.qh.dtype)
+            base_state = template_state.update(qh=qh)
+            return stepped_model.initialise_stepper_state(
+                stepped_model.model.initialise_param_state(base_state, params),
+                forcing_key=forcing_key,
+            )
 
-        base_state = template_state.update(qh=init_qh)
-
-        init_stepper_state = forced_model.initialise_stepper_state(
-            forced_model.model.initialise_param_state(
-                base_state,
-                closure_params
-            ),
-            forcing_key=init_key,
+        init_stepper_state = _initial_stepper_state(
+            forced_model, closure_params, truth_traj[0], init_key
         )
 
         real_shape = truth_traj.shape[-2:]
 
+        def _to_physical(q0, dqh):
+            """Rebuild the physical-space trajectory from its spectral increments."""
+            qh0 = jnp.fft.rfftn(q0, axes=(-2, -1), norm='ortho')
+            qh_traj = jnp.concatenate(
+                [qh0[None, ...], qh0[None, ...] + jnp.cumsum(dqh, axis=0)],
+                axis=0,
+            )
+            return jax.vmap(
+                lambda x: jnp.fft.irfftn(
+                    x,
+                    axes=(-2, -1),
+                    norm='ortho',
+                    s=real_shape,
+                )
+            )(qh_traj)
+
         # ML closure rollout
-        def _step(carry, _x):
-            dq, _ = closure_adapter.predict(
-                carry.state.model_state,
-                closure_params,
-                carry.state.param_aux.value,
-                lr_model,
-            )
+        def _run_rollout(initial_state, params):
+            def _step(carry, _x):
+                dq, _ = closure_adapter.predict(
+                    carry.state.model_state,
+                    params,
+                    carry.state.param_aux.value,
+                    lr_model,
+                )
 
-            next_state = forced_model.step_model(carry, closure_params)
+                next_state = forced_model.step_model(carry, params)
 
-            dqh_total = (
-                next_state.state.model_state.qh
-                - carry.state.model_state.qh
-            )
+                dqh_total = (
+                    next_state.state.model_state.qh
+                    - carry.state.model_state.qh
+                )
 
-            return next_state, (dqh_total, dq)
+                return next_state, (dqh_total, dq)
 
-        def _run_rollout():
             _, outputs = jax.lax.scan(
                 _step,
-                init_stepper_state,
+                initial_state,
                 None,
                 length=n_intervals,
             )
@@ -411,12 +422,9 @@ def make_validation_epoch(lr_model, dt, init_key, closure_scale=0.1):
             rollout_prediction_seconds,
             (traj_dqh, sgs_increment_step),
             rollout_timing_samples,
-        ) = benchmark_jax_call(_run_rollout)
+        ) = benchmark_jax_call(_run_rollout, init_stepper_state, closure_params)
 
-        teacher_latent = forced_model.model.initialise_param_state(
-            base_state,
-            closure_params,
-        ).param_aux.value
+        teacher_latent = init_stepper_state.state.param_aux.value
 
         def _teacher_forced_step(latent_state, q):
             qh = jnp.fft.rfftn(q, axes=(-2, -1), norm='ortho').astype(template_state.qh.dtype)
@@ -448,31 +456,8 @@ def make_validation_epoch(lr_model, dt, init_key, closure_scale=0.1):
         )
         jax.block_until_ready((teacher_forced_sgs, resolved_tendency, target_sgs))
 
-        # Reconstruct trajectories in physical space
-        qh0 = jnp.fft.rfftn(
-            truth_traj[0],
-            axes=(-2, -1),
-            norm='ortho'
-        )
+        pred = _to_physical(truth_traj[0], traj_dqh)
 
-        qh_traj = jnp.concatenate(
-            [
-                qh0[None, ...],
-                qh0[None, ...] + jnp.cumsum(traj_dqh, axis=0),
-            ],
-            axis=0,
-        )
-
-        pred = jax.vmap(
-            lambda x: jnp.fft.irfftn(
-                x,
-                axes=(-2, -1),
-                norm='ortho',
-                s=real_shape,
-            )
-        )(qh_traj)
-
-        
         # Build a physics-only model (no closure) for comparison
         from model.ML.architectures.zero import ZeroModel
         zero_closure = ZeroModel()
@@ -484,12 +469,8 @@ def make_validation_epoch(lr_model, dt, init_key, closure_scale=0.1):
             closure_scale=1.0,  # No scaling for zero model
         )
         
-        init_zero_state = zero_model.initialise_stepper_state(
-            zero_model.model.initialise_param_state(
-                base_state,
-                zero_params
-            ),
-            init_key
+        init_zero_state = _initial_stepper_state(
+            zero_model, zero_params, truth_traj[0], init_key
         )
         
         # Zero model rollout
@@ -501,10 +482,10 @@ def make_validation_epoch(lr_model, dt, init_key, closure_scale=0.1):
             )
             return next_state, dqh_total
         
-        def _run_zero_rollout():
+        def _run_zero_rollout(initial_state):
             _, zero_dqh = jax.lax.scan(
                 _zero_step,
-                init_zero_state,
+                initial_state,
                 None,
                 length=n_intervals,
             )
@@ -514,25 +495,30 @@ def make_validation_epoch(lr_model, dt, init_key, closure_scale=0.1):
             zero_rollout_prediction_seconds,
             zero_dqh,
             zero_rollout_timing_samples,
-        ) = benchmark_jax_call(_run_zero_rollout)
-        
-        zero_qh_traj = jnp.concatenate(
-            [
-                qh0[None, ...],
-                qh0[None, ...] + jnp.cumsum(zero_dqh, axis=0),
-            ],
-            axis=0,
-        )
-        
-        zero = jax.vmap(
-            lambda x: jnp.fft.irfftn(
-                x,
-                axes=(-2, -1),
-                norm='ortho',
-                s=real_shape,
-            )
-        )(zero_qh_traj)  
-        
+        ) = benchmark_jax_call(_run_zero_rollout, init_zero_state)
+
+        zero = _to_physical(truth_traj[0], zero_dqh)
+
+        # Roll out the extra ensemble members, compiling each rollout only once
+        ensemble = []
+        if extra_members:
+            rollout = jax.jit(lambda state, params: _run_rollout(state, params)[0])
+            zero_rollout = jax.jit(_run_zero_rollout)
+            for member_truth, member_key in extra_members:
+                q0 = jnp.asarray(member_truth[0])
+                member_dqh = rollout(
+                    _initial_stepper_state(forced_model, closure_params, q0, member_key),
+                    closure_params,
+                )
+                member_zero_dqh = zero_rollout(
+                    _initial_stepper_state(zero_model, zero_params, q0, member_key)
+                )
+                ensemble.append({
+                    "truth": member_truth,
+                    "pred": jax.device_get(_to_physical(q0, member_dqh)),
+                    "zero": jax.device_get(_to_physical(q0, member_zero_dqh)),
+                })
+
         # Rollout SGS (what was actually applied during deployment)
         sgs_increment = sgs_increment_step
 
@@ -552,6 +538,8 @@ def make_validation_epoch(lr_model, dt, init_key, closure_scale=0.1):
             "target_sgs": jax.device_get(target_sgs),
 
             "truth": jax.device_get(truth_traj),
+
+            "ensemble": ensemble,
         }
         return result
 

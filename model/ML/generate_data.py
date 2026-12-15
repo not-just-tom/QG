@@ -11,6 +11,9 @@ from zarr.codecs import BloscCodec
 
 logger = logging.getLogger(__name__)
 
+# Number of held-out trajectories behind the mean/std of the validation loss rollout.
+VALIDATION_ENSEMBLE_SIZE = 4
+
 
 def _log_blowup(q_traj, lr_model, label):
     """Log when a coarse trajectory went non-finite and the per-layer rms speed
@@ -198,8 +201,13 @@ def generate_train_data(cfg, params, tau_eddy, timing_metadata, hr_model, lr_mod
     logger.info(f"Saved to {zarr_path}")
 
 
-def _generate_validation_trajectory(cfg, params, tau_eddy, hr_model, lr_model, init_key):
-    """Generate one deterministic validation trajectory."""
+def _generate_validation_trajectory(
+    cfg, params, tau_eddy, hr_model, lr_model, init_key, forcing_key=None
+):
+    """Generate one deterministic validation trajectory.
+
+    `forcing_key` seeds the stochastic forcing; by default it comes from the model seed.
+    """
     validation_rollout = int(cfg.plotting.validation_rollout)
     if validation_rollout <= 0:
         raise ValueError("plotting.validation_rollout must be positive")
@@ -250,7 +258,8 @@ def _generate_validation_trajectory(cfg, params, tau_eddy, hr_model, lr_model, i
     )(jax.random.split(init_key, 1))
     spinup_time = cfg.plotting.spinup * tau_eddy
     spinup_steps = int(spinup_time // hr_model.stepper.dt)
-    spun_up_states = hr_model.spinup(init_states, spinup_steps)
+    forcing_keys = None if forcing_key is None else forcing_key[None]
+    spun_up_states = hr_model.spinup(init_states, spinup_steps, forcing_keys)
     init_state = jax.tree_util.tree_map(lambda value: value[0], spun_up_states)
     logger.info("Spun up validation initial state for %d high-res steps", spinup_steps)
     trajectory = jax.device_get(generate_trajectory(init_state, validation_rollout))
@@ -338,3 +347,35 @@ def extend_validation(cfg, params, tau_eddy, hr_model, lr_model, hr_dir):
         current_steps,
         target_steps,
     )
+
+
+def ensure_validation_ensemble(
+    cfg, params, tau_eddy, hr_model, lr_model, hr_dir, n_members=VALIDATION_ENSEMBLE_SIZE
+):
+    """Create any missing (or too short) extra held-out validation trajectories.
+
+    Member 0 is the existing `validation_trajectory`. The others have their own
+    initial condition and forcing, and are saved so they are only generated once.
+    """
+    zarr_path = os.path.join(hr_dir, "trajectories.zarr")
+    z_root = zarr.open_group(zarr_path, mode="a")
+    target_steps = int(cfg.plotting.validation_rollout)
+    compressor = BloscCodec(cname="zstd", clevel=3, shuffle="bitshuffle")
+    for member in range(1, n_members):
+        name = f"validation_trajectory_{member}"
+        if name in z_root and z_root[name].shape[0] >= target_steps:
+            continue
+        logger.info("Generating validation trajectory %d/%d", member + 1, n_members)
+        init_key = jax.random.fold_in(_validation_init_key(params), member)
+        trajectory = _generate_validation_trajectory(
+            cfg, params, tau_eddy, hr_model, lr_model, init_key,
+            forcing_key=jax.random.fold_in(init_key, 1),
+        )
+        z_root.create_array(
+            name,
+            data=trajectory,
+            chunks=(min(128, trajectory.shape[0]), *trajectory.shape[1:]),
+            compressors=[compressor],
+            attributes={"init_key": np.asarray(init_key).tolist()},
+            overwrite=True,
+        )

@@ -74,7 +74,7 @@ ml:
 
 
 architectures:
-  cnn:
+  cnn: # Ross et al. (2023) use nlayers: 8, kernel_size: 3, activation: relu (first two layers are always 5x5)
     learning_rate: 0.0001
     loss: mse
     nlayers: [6, 8, 10]

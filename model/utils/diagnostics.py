@@ -1925,6 +1925,24 @@ class MultiModelLossRolloutDiagnostic(Diagnostic):
     name = "loss_rollout"
     output = "png"
 
+    @staticmethod
+    def _shade_std(ax, line, std):
+        """Shade +/- one standard deviation around a mean-loss line."""
+        if std is None:
+            return
+        steps, mean = line.get_data()
+        std = np.asarray(std)
+        if std.shape != mean.shape:
+            raise ValueError("Loss standard deviation must match the loss shape")
+        ax.fill_between(
+            steps,
+            np.maximum(mean - std, 0.0),  # the losses cannot be negative
+            mean + std,
+            color=line.get_color(),
+            alpha=0.2,
+            linewidth=0,
+        )
+
     def run(self, trajs, out_path, cadence):
         model_names = trajs.get("model_names", [])
         fig, ax = plt.subplots(figsize=(9, 5))
@@ -1950,6 +1968,9 @@ class MultiModelLossRolloutDiagnostic(Diagnostic):
                     loss_by_step,
                     label=f"{model_name} ({loss_name})",
                 )
+                self._shade_std(
+                    ax, model_line, result.get("validation_loss_rollout_std")
+                )
                 zero_loss_by_step = result.get("zero_validation_loss_rollout")
                 if zero_loss_by_step is not None:
                     zero_loss_by_step = np.asarray(zero_loss_by_step)
@@ -1961,12 +1982,15 @@ class MultiModelLossRolloutDiagnostic(Diagnostic):
                             f"Model {model_name!r} has invalid zero-model "
                             "per-step validation loss"
                         )
-                    ax.plot(
+                    zero_line, = ax.plot(
                         np.arange(1, zero_loss_by_step.size + 1),
                         zero_loss_by_step,
                         color=model_line.get_color(),
                         linestyle="--",
                         label=f"zero ({model_name}; {loss_name})",
+                    )
+                    self._shade_std(
+                        ax, zero_line, result.get("zero_validation_loss_rollout_std")
                     )
                 plotted = True
         else:
@@ -1979,11 +2003,12 @@ class MultiModelLossRolloutDiagnostic(Diagnostic):
             if loss_by_step.ndim != 1 or loss_by_step.size == 0:
                 raise ValueError("Per-step validation loss must be a non-empty 1D array")
             loss_name = trajs.get("loss_name", "configured loss")
-            ax.plot(
+            model_line, = ax.plot(
                 np.arange(1, loss_by_step.size + 1),
                 loss_by_step,
                 label=str(loss_name),
             )
+            self._shade_std(ax, model_line, trajs.get("loss_rollout_std"))
             zero_loss_by_step = trajs.get("zero_loss_rollout")
             if zero_loss_by_step is not None:
                 zero_loss_by_step = np.asarray(zero_loss_by_step)
@@ -1995,13 +2020,14 @@ class MultiModelLossRolloutDiagnostic(Diagnostic):
                         "Zero-model per-step validation loss must match "
                         "the model loss shape"
                     )
-                ax.plot(
+                zero_line, = ax.plot(
                     np.arange(1, zero_loss_by_step.size + 1),
                     zero_loss_by_step,
                     label=f"zero ({loss_name})",
                     linestyle="--",
                     color="C2",
                 )
+                self._shade_std(ax, zero_line, trajs.get("zero_loss_rollout_std"))
             plotted = True
 
         if not plotted:

@@ -421,13 +421,13 @@ class ZarrDataLoader:
         key = jnp.asarray(self.traj_group[traj_name].attrs['init_key'], dtype=jnp.uint32)
         return self.traj_group[traj_name][:], key
 
-    def load_validation(self):
-        """Load the separate validation trajectory and its initialization key."""
-        if "validation_trajectory" not in self.z_root:
+    def load_validation(self, name="validation_trajectory"):
+        """Load a separate validation trajectory and its initialization key."""
+        if name not in self.z_root:
             raise FileNotFoundError(
-                f"No validation trajectory found in {self.zarr_path}"
+                f"No {name} found in {self.zarr_path}"
             )
-        validation = self.z_root["validation_trajectory"]
+        validation = self.z_root[name]
         if "init_key" not in validation.attrs:
             raise ValueError(
                 f"Validation trajectory in {self.zarr_path} has no initialization key"

@@ -55,7 +55,7 @@ from model.ML.train import make_train_epoch, make_test_epoch, make_validation_ep
 from model.ML.architectures.build_model import build_closure
 from model.ML.utils.coarsen import coarsen
 from model.ML.utils.loss import build_loss
-from model.ML.generate_data import generate_train_data, generate_validation, extend_validation
+from model.ML.generate_data import generate_train_data, generate_validation, extend_validation, ensure_validation_ensemble, VALIDATION_ENSEMBLE_SIZE
 from model.ML.utils.dataloading import find_existing_closure, find_existing_data, ZarrDataLoader, checkpointer, prefetch_generator
 from model.utils.logging import configure_logging
 from model.utils.plotting import find_output_dir, gif_that, Plotter
@@ -77,7 +77,11 @@ import gc
 # =========================================
 # Main loop to run from Command Line 
 # =========================================
-def run(cfg):
+# High-res rollout timings, shared by every model run in this process
+_HIGH_RES_SECONDS = {}
+
+
+def run(cfg, quick=False):
     # load values
     dt = cfg.plotting.dt
     spinup = cfg.plotting.spinup
@@ -259,6 +263,12 @@ def run(cfg):
                     import shutil
                     shutil.rmtree(run_dir)
             data_loader = ZarrDataLoader(run_dir)
+
+    # The loss rollout's mean/std needs several held-out trajectories
+    use_ensemble = cfg.ml.enabled and not quick and os.environ.get('HPC_RUN', '0') != '1'
+    if use_ensemble:
+        ensure_validation_ensemble(cfg, params, tau_eddy, hr_model, lr_model, run_dir)
+        data_loader = ZarrDataLoader(run_dir)
 
     trajectories = {}
     trajectories['grid'] = lr_model.get_grid()
@@ -781,7 +791,13 @@ def run(cfg):
     
     # Build validation function and run it on a held-out trajectory
     validation_epoch = make_validation_epoch(lr_model, low_res_dt, init_key, closure_scale=closure_scale)
-    validation_results = validation_epoch(truth_traj, cfg, closure)
+    extra_members = []
+    if use_ensemble:
+        for member in range(1, VALIDATION_ENSEMBLE_SIZE):
+            member_traj, member_key = data_loader.load_validation(f"validation_trajectory_{member}")
+            extra_members.append((member_traj[:validation_rollout], member_key))
+    validation_results = validation_epoch(truth_traj, cfg, closure, extra_members)
+    ensemble = validation_results.pop("ensemble")
     rollout_prediction_seconds = validation_results["rollout_prediction_seconds"]
     trajectories.update(validation_results)
 
@@ -823,6 +839,25 @@ def run(cfg):
         truth[:n_common]
     )
     zero_validation_loss_rollout = per_step_configured_loss(zero_rollout_residuals)
+    validation_loss_rollout_std = None
+    zero_validation_loss_rollout_std = None
+    if ensemble:
+        # Mean and standard deviation over the held-out trajectories
+        def ensemble_stats(first_loss, field):
+            losses = np.stack([first_loss] + [
+                per_step_configured_loss(
+                    jnp.asarray(member[field][:n_common] - member["truth"][:n_common])
+                )
+                for member in ensemble
+            ])
+            return losses.mean(axis=0), losses.std(axis=0, ddof=1)
+
+        validation_loss_rollout, validation_loss_rollout_std = ensemble_stats(
+            validation_loss_rollout, "pred"
+        )
+        zero_validation_loss_rollout, zero_validation_loss_rollout_std = ensemble_stats(
+            zero_validation_loss_rollout, "zero"
+        )
     validation_mae_rollout = jax.device_get(
         jnp.mean(jnp.abs(rollout_residuals), axis=(1, 2, 3))
     )
@@ -850,6 +885,8 @@ def run(cfg):
     loss_name = cfg["architectures"][model_type]["loss"]
     trajectories["loss_rollout"] = validation_loss_rollout
     trajectories["zero_loss_rollout"] = zero_validation_loss_rollout
+    trajectories["loss_rollout_std"] = validation_loss_rollout_std
+    trajectories["zero_loss_rollout_std"] = zero_validation_loss_rollout_std
     trajectories["correlation_rollout"] = validation_correlation_rollout
     trajectories["zero_correlation_rollout"] = zero_validation_correlation_rollout
     trajectories["loss_name"] = loss_name
@@ -859,9 +896,11 @@ def run(cfg):
         "validation_loss": validation_loss,
         "validation_mae": validation_mae,
         "validation_loss_rollout": validation_loss_rollout,
+        "validation_loss_rollout_std": validation_loss_rollout_std,
         "validation_mae_rollout": validation_mae_rollout,
         "zero_validation_loss": zero_validation_loss,
         "zero_validation_loss_rollout": zero_validation_loss_rollout,
+        "zero_validation_loss_rollout_std": zero_validation_loss_rollout_std,
         "zero_validation_mae": zero_validation_mae,
         "zero_validation_mae_rollout": zero_validation_mae_rollout,
         "validation_correlation": validation_correlation,
@@ -890,22 +929,31 @@ def run(cfg):
         print("HPC mode: skipped plotting")
         return validation_loss
     else:
-        high_resolution_rollout_seconds = time_model_rollout(
-            hr_model,
-            key,
-            max(1, (n_common - 1) * int(params["hr_nx"] / params["nx"])),
-            **({"n_jets": n_jets, "pseudo": True} if n_jets is not None else {}),
-        )
-        comparison_result["high_resolution_rollout_seconds"] = (
-            high_resolution_rollout_seconds
-        )
-        outbase = os.path.join(cfg.filepaths.out_dir)
-        out_dir, found = find_output_dir(outbase, params, model_type, metadata=meta, id=str(id))
-        if found:
-            logger.info(f"Found existing output directory with matching parameters")
+        # The high-res model doesn't depend on the closure, so only time it once
+        high_res_steps = max(1, (n_common - 1) * int(params["hr_nx"] / params["nx"]))
+        timing_key = (json.dumps(params, sort_keys=True), high_res_steps)
+        if timing_key not in _HIGH_RES_SECONDS:
+            _HIGH_RES_SECONDS[timing_key] = time_model_rollout(
+                hr_model,
+                key,
+                high_res_steps,
+                **({"n_jets": n_jets, "pseudo": True} if n_jets is not None else {}),
+            )
+            logger.info(
+                "High-res reference rollout took %.1fs for %d steps; reusing this for later models",
+                _HIGH_RES_SECONDS[timing_key], high_res_steps,
+            )
+        comparison_result["high_resolution_rollout_seconds"] = _HIGH_RES_SECONDS[timing_key]
+        if not quick:
+            outbase = os.path.join(cfg.filepaths.out_dir)
+            out_dir, found = find_output_dir(outbase, params, model_type, metadata=meta, id=str(id))
+            if found:
+                logger.info(f"Found existing output directory with matching parameters")
+            else:
+                os.makedirs(out_dir, exist_ok=True)
+            Plotter(cfg, trajectories=trajectories, out_dir=out_dir, cadence=cadence).plot()
         else:
-            os.makedirs(out_dir, exist_ok=True)
-        Plotter(cfg, trajectories=trajectories, out_dir=out_dir, cadence=cadence).plot()
+            logger.info("Quick mode: skipped individual plots for %s", model_type)
 
     return comparison_result
 
@@ -922,7 +970,11 @@ def main():
     p.add_argument('--dry-run', action='store_true', help='Print sweep jobs but do not execute')
     p.add_argument('--generate-only', action='store_true', help='Only generate dataset then exit')
     p.add_argument('--hpc-run', help='HPC mode: no plotting; collect final validation MSE for sweep ranking')
+    p.add_argument('--quick', action='store_true', help='Validate on one trajectory and skip individual model plots; only produce the final model comparison plots')
     args = p.parse_args()
+
+    if args.quick and (args.generate_only or args.hpc_run):
+        p.error('--quick cannot be combined with --generate-only or --hpc-run, which skip the comparison plots')
 
     # If requested, set an env var so `run()` can detect generate-only behavior.
     if args.generate_only:
@@ -946,6 +998,15 @@ def main():
     model_types = cfg_plain.get('ml', {}).get('model_type')
     if not isinstance(model_types, list):
         model_types = [model_types]
+    # Fail before any training if the comparison plots could never be produced.
+    if args.quick:
+        has_sweep = any(
+            isinstance(v, list) and len(v) > 1
+            for m in model_types
+            for v in (cfg_plain.get('architectures', {}).get(m) or {}).values()
+        )
+        if not base_cfg.ml.enabled or (len(set(model_types)) < 2 and not has_sweep):
+            p.error('--quick needs ml.enabled: true and at least two models to compare (several ml.model_type entries or a sweep)')
     comparison_results = {}
     for model_type in model_types:
         archs = cfg_plain.get('architectures', {})
@@ -960,7 +1021,7 @@ def main():
             if args.dry_run:
                 print('No sweep axes found; would run single job with provided config.')
                 return
-            result = run(model_run)
+            result = run(model_run, quick=args.quick)
             if isinstance(result, dict) and os.environ.get('HPC_RUN', '0') != '1':
                 comparison_results[model_type] = result
         else:
@@ -999,7 +1060,7 @@ def main():
 
                 # run() will return a scalar metric when in HPC mode; otherwise None
                 try:
-                    run_result = run(cfg_run)
+                    run_result = run(cfg_run, quick=args.quick)
                     metric = run_result.get('validation_loss') if isinstance(run_result, dict) else run_result
                 except Exception:
                     # If a single sweep job fails, log and continue to next combo
