@@ -8,7 +8,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --mem=64G
-#SBATCH --time=24:00:00
+#SBATCH --time=2:00:00
 
 source /opt/software/manual/apps/Miniforge/etc/profile.d/conda.sh
 conda activate QG
@@ -20,5 +20,5 @@ cd $SLURM_SUBMIT_DIR
 OUTDIR=$SLURM_SUBMIT_DIR/outputs/${SLURM_JOB_ID}
 mkdir -p logs "${OUTDIR}"
 mkdir -p $OUTDIR
-python run.py --config config/default.yaml --outdir $OUTDIR --hpc-run True
+python run.py --config config/default.yaml --outdir $OUTDIR
 
