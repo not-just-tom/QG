@@ -5,6 +5,8 @@ import numpy as np
 import matplotlib
 matplotlib.use("Agg")  # non-interactive backend for diagnostics
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from typing import NamedTuple
 from matplotlib.animation import FuncAnimation, PillowWriter
 import importlib
 import model.utils.physics_ops
@@ -132,71 +134,174 @@ def rollout_correlation(pred, truth):
     return per_step, overall
 
 
-# Filled markers only; "*" is reserved for the high-resolution reference.
-_ARCHITECTURE_MARKERS = ["o", "s", "^", "D", "v", "P", "X", "<", ">", "h", "p", "8"]
+# One fixed (colour, marker) per architecture, so a model type looks the same in
+# every plot and every run. "*" is reserved for the high-resolution reference.
+_ARCHITECTURE_STYLES = {
+    "cnn": ("#257de0", "o"),
+    "rno": ("#ec4647", "s"),
+    "fno": ("#00b894", "^"),
+    "resnet": ("#f2a600", "D"),
+    "gru": ("#ee7fac", "v"),
+    "unet": ("#008a17", "P"),
+    "mlp": ("#6a4ce2", "X"),
+    "diffusion": ("#f47230", "h"),
+    "zero": ("0.5", "p"),
+    "leith": ("0.3", "<"),
+    "biharmonic": ("0.3", ">"),
+    "dsm": ("0.3", "8"),
+}
+_OTHER_ARCHITECTURE_STYLE = ("0.6", "d")
 
 
-def _architecture_styles(results):
-    """Give every architecture type its own colour and marker.
+class _ModelStyle(NamedTuple):
+    architecture: str
+    colour: str
+    marker: str
+    variant: str  # sweep settings, or "" when the name is just the architecture
+    best: bool  # the best variant of its architecture
 
-    Returns ``{model_name: (architecture, colour, marker, variant_label)}``.
-    The variant label is the model name minus its architecture prefix (e.g.
-    the sweep settings), or "" when the name is just the architecture.
+
+def _model_styles(results):
+    """Return ``{model_name: _ModelStyle}``.
+
+    The best variant of each architecture is the one with the highest overall PV
+    correlation with truth, whichever quantity is being plotted, so that the same
+    model is highlighted everywhere. If every variant blew up, none is best.
     """
-    architectures = []
-    for model_name, result in results.items():
-        architecture = str(result.get("model_type") or model_name)
-        if architecture not in architectures:
-            architectures.append(architecture)
+    def architecture_of(name):
+        return str(results[name].get("model_type") or name)
+
+    best = {}
+    for name, result in results.items():
+        score = float(result.get("validation_correlation", np.nan))
+        architecture = architecture_of(name)
+        if np.isfinite(score) and score > best.get(architecture, (-np.inf,))[0]:
+            best[architecture] = (score, name)
+
     styles = {}
-    for model_name, result in results.items():
-        architecture = str(result.get("model_type") or model_name)
-        index = architectures.index(architecture)
+    for name in results:
+        architecture = architecture_of(name)
+        colour, marker = _ARCHITECTURE_STYLES.get(
+            architecture.lower(), _OTHER_ARCHITECTURE_STYLE
+        )
         variant = (
-            model_name[len(architecture):].strip(" _-")
-            if model_name.startswith(architecture)
-            else model_name
+            name[len(architecture):].strip(" _-")
+            if name.startswith(architecture)
+            else name
         )
-        styles[model_name] = (
-            architecture,
-            f"C{index % 10}",
-            _ARCHITECTURE_MARKERS[index % len(_ARCHITECTURE_MARKERS)],
-            variant,
-        )
+        is_best = best.get(architecture, (None, None))[1] == name
+        styles[name] = _ModelStyle(architecture, colour, marker, variant, is_best)
     return styles
 
 
-def _scatter_by_architecture(ax, xs, ys, model_names, styles):
-    """Scatter models with one legend entry per architecture, labelling variants."""
-    by_architecture = {}
-    for x, y, model_name in zip(xs, ys, model_names):
-        architecture, colour, marker, variant = styles[model_name]
-        by_architecture.setdefault(architecture, (colour, marker, []))[2].append(
-            (x, y, variant)
+def _plot_model_line(ax, x, y, style):
+    """Draw one model: bold solid for the best of its type, thin dashed otherwise."""
+    if style.best:
+        line, = ax.plot(
+            x, y, color=style.colour, linewidth=2.8, zorder=3,
+            marker=style.marker, markersize=6, markeredgecolor="white",
+            markevery=max(1, len(x) // 8),
         )
-    for architecture, (colour, marker, members) in by_architecture.items():
+    else:
+        line, = ax.plot(
+            x, y, color=style.colour, linewidth=1, linestyle="--", alpha=0.55, zorder=2,
+        )
+    return line
+
+
+def _scatter_models(ax, xs, ys, model_names, styles, front):
+    """Scatter models, emphasising the best of each type. Other models on the Pareto
+    `front` get their settings written beside them (the key has the best ones')."""
+    labelled = [
+        i for i in front if i < len(model_names) and not styles[model_names[i]].best
+    ]
+    for x, y, name in zip(xs, ys, model_names):
+        style = styles[name]
         ax.scatter(
-            [x for x, _, _ in members],
-            [y for _, y, _ in members],
-            s=80,
-            alpha=0.85,
-            color=colour,
-            marker=marker,
-            edgecolors="black",
-            linewidths=0.5,
-            label=f"{architecture} ({len(members)})" if len(members) > 1 else architecture,
-            zorder=3,
+            [x], [y],
+            s=130 if style.best else 40,
+            alpha=1.0 if style.best else 0.55,
+            color=style.colour,
+            marker=style.marker,
+            edgecolors="black" if style.best else "white",
+            linewidths=1.2 if style.best else 0.5,
+            zorder=4 if style.best else 3,
         )
-        for x, y, variant in members:
-            if variant:
-                ax.annotate(
-                    variant,
-                    (x, y),
-                    xytext=(5, 5),
-                    textcoords="offset points",
-                    fontsize=7,
-                    color=colour,
-                )
+    for count, i in enumerate(labelled):
+        # Alternate heights so that labels of neighbouring points don't collide
+        ax.annotate(
+            styles[model_names[i]].variant, (xs[i], ys[i]),
+            xytext=(8, -10 - 10 * (count % 2)), textcoords="offset points",
+            fontsize=7, color="0.2", zorder=5,
+        )
+
+
+def _pareto_front(xs, ys):
+    """Indices, sorted by x, of the points no other beats on both low x and high y."""
+    front = [
+        i for i in range(len(xs))
+        if not any(
+            xs[j] <= xs[i] and ys[j] >= ys[i] and (xs[j] < xs[i] or ys[j] > ys[i])
+            for j in range(len(xs))
+        )
+    ]
+    return sorted(front, key=lambda i: xs[i])
+
+
+def _model_key(styles, shown, scatter=False):
+    """Key entries: one per architecture in `shown`, then what bold/dashed mean."""
+    shown = [styles[name] for name in shown]
+    handles = []
+    for architecture in dict.fromkeys(style.architecture for style in shown):
+        members = [style for style in shown if style.architecture == architecture]
+        best = next((style for style in members if style.best), None)
+        label = architecture
+        if best is None:
+            label += "\n(all blew up)"
+        elif len(members) > 1 and best.variant:
+            label += "\n" + best.variant.replace(", ", "\n")
+        handles.append(Line2D(
+            [], [], color=members[0].colour, marker=members[0].marker, markersize=7,
+            linewidth=0 if scatter else 2.8, label=label,
+        ))
+    if any(style.best for style in shown) and not all(style.best for style in shown):
+        if scatter:
+            best_kwargs = dict(
+                marker="o", linewidth=0, markersize=10, color="0.6", markeredgecolor="black"
+            )
+            other_kwargs = dict(marker="o", linewidth=0, markersize=5, color="0.6")
+        else:
+            best_kwargs = dict(linewidth=2.8, color="0.4")
+            other_kwargs = dict(linewidth=1, linestyle="--", color="0.4")
+        handles.append(Line2D(
+            [], [], label="best of type, settings listed\n(highest PV correlation)", **best_kwargs
+        ))
+        handles.append(Line2D([], [], label="other variants", **other_kwargs))
+    return handles
+
+
+def _save_with_key(fig, out_path, handles):
+    """Save `fig` with its key underneath the axes."""
+    fig.tight_layout()
+    if handles:
+        # Use as many columns as fit within the width of the figure
+        for ncol in range(len(handles), 0, -1):
+            key = fig.legend(
+                handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.0),
+                ncol=ncol, fontsize=8, frameon=False, columnspacing=1.5,
+            )
+            if ncol == 1 or key.get_window_extent().width <= fig.bbox.width:
+                break
+            key.remove()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _title_with_omissions(title, n_omitted, n_total):
+    """Say on the figure itself when blown-up models have been left out."""
+    if not n_omitted:
+        return title
+    return f"{title}\n{n_omitted} of {n_total} models not shown: rollout blew up"
 
 
 # ============================================================
@@ -1801,64 +1906,39 @@ class MultiModelComparisonDiagnostic(Diagnostic):
         k, E_truth_avg = compute_avg_spectrum(q_truth)
         k_damping = 0.65 * np.pi / grid.dx
         
-        # Create plot
-        fig, ax = plt.subplots(figsize=(8, 5))
-        
-        # Left plot: KE spectra
-        ax.loglog(k[1:], E_truth_avg[1:], label="Truth", color="black", linewidth=2)
-        
-        colors = plt.cm.tab10(np.linspace(0, 1, len(model_names)))
-        
-        for i, model_name in enumerate(model_names):
-            pred_key = f"pred_{model_name}"
-            q_pred = trajs.get(pred_key)
-            
-            if q_pred is not None:
-                q_pred = np.asarray(q_pred)
-                _, E_pred_avg = compute_avg_spectrum(q_pred)
-                
-                ax.loglog(k[1:], E_pred_avg[1:], label=model_name, 
-                         color=colors[i], linestyle='--', alpha=0.8)
+        fig, ax = plt.subplots(figsize=(9, 5))
+        styles = _model_styles(trajs["model_results"])
+        truth_line, = ax.loglog(
+            k[1:], E_truth_avg[1:], label="Truth", color="black", linewidth=2, zorder=4
+        )
 
-        ax.axvline(
+        shown = []
+        for model_name in model_names:
+            q_pred = trajs.get(f"pred_{model_name}")
+            if q_pred is None:
+                continue
+            _, E_pred_avg = compute_avg_spectrum(np.asarray(q_pred))
+            if not np.all(np.isfinite(E_pred_avg)):
+                continue
+            _plot_model_line(ax, k[1:], E_pred_avg[1:], styles[model_name])
+            shown.append(model_name)
+
+        damping_line = ax.axvline(
             k_damping,
-            color="purple",
+            color="0.4",
             linestyle=":",
             label="Exact-filter damping onset",
         )
-        
+
         ax.set_xlabel("Wavenumber k")
         ax.set_ylabel("E(k)")
-        ax.set_title("KE Spectrum Comparison")
+        ax.set_title(_title_with_omissions(
+            "KE Spectrum Comparison", len(model_names) - len(shown), len(model_names)
+        ))
         ax.grid(True, which="both", alpha=0.3)
-        ax.legend()
-        
-        # Right plot: Relative errors
-        # ax = axes[1]
-        #
-        # for i, model_name in enumerate(model_names):
-        #     pred_key = f"pred_{model_name}"
-        #     q_pred = trajs.get(pred_key)
-        #
-        #     if q_pred is not None:
-        #         q_pred = np.asarray(q_pred)
-        #         _, E_pred_avg = compute_avg_spectrum(q_pred)
-        #
-        #         # Compute relative error
-        #         rel_error = np.abs(E_pred_avg - E_truth_avg) / (E_truth_avg + 1e-10)
-        #
-        #         ax.loglog(k[1:], rel_error[1:], label=model_name,
-        #                   color=colors[i], alpha=0.8)
-        #
-        # ax.set_xlabel("Wavenumber k")
-        # ax.set_ylabel("Relative Error")
-        # ax.set_title("Relative Error in KE Spectrum")
-        # ax.grid(True, which="both", alpha=0.3)
-        # ax.legend()
-        
-        plt.tight_layout()
-        fig.savefig(out_path, dpi=150, bbox_inches="tight")
-        plt.close(fig)
+        _save_with_key(
+            fig, out_path, [truth_line, damping_line, *_model_key(styles, shown)]
+        )
 
 
 class MultiModelLossDiagnostic(Diagnostic):
@@ -1874,50 +1954,25 @@ class MultiModelLossDiagnostic(Diagnostic):
             return
         
         fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-        
-        colors = plt.cm.tab10(np.linspace(0, 1, len(model_names)))
-        
-        # Left plot: Training loss
-        ax = axes[0]
-        for i, model_name in enumerate(model_names):
-            loss_key = f"loss_history_{model_name}"
-            losses = trajs.get(loss_key, {})
-            
-            if losses:
-                train = np.asarray(losses.get("train", []))
-                if train.size:
-                    ax.plot(np.arange(1, len(train) + 1), train, 
-                           label=model_name, color=colors[i], alpha=0.8)
-        
-        ax.set_xlabel("Epoch")
-        ax.set_ylabel("Training Loss")
-        ax.set_title("Training Loss Comparison")
-        ax.grid(True, alpha=0.3)
-        ax.legend()
-        ax.set_yscale('log')
-        
-        # Right plot: Test loss
-        ax = axes[1]
-        for i, model_name in enumerate(model_names):
-            loss_key = f"loss_history_{model_name}"
-            losses = trajs.get(loss_key, {})
-            
-            if losses:
-                test = np.asarray(losses.get("test", []))
-                if test.size:
-                    ax.plot(np.arange(1, len(test) + 1), test, 
-                           label=model_name, color=colors[i], alpha=0.8)
-        
-        ax.set_xlabel("Epoch")
-        ax.set_ylabel("Test Loss")
-        ax.set_title("Test Loss Comparison")
-        ax.grid(True, alpha=0.3)
-        ax.legend()
-        ax.set_yscale('log')
-        
-        plt.tight_layout()
-        fig.savefig(out_path, dpi=150, bbox_inches="tight")
-        plt.close(fig)
+        styles = _model_styles(trajs["model_results"])
+        shown = []
+        for ax, split, title in zip(axes, ("train", "test"), ("Training", "Test")):
+            for model_name in model_names:
+                losses = trajs.get(f"loss_history_{model_name}") or {}
+                values = np.asarray(losses.get(split, []))
+                if values.size:
+                    _plot_model_line(
+                        ax, np.arange(1, values.size + 1), values, styles[model_name]
+                    )
+                    if model_name not in shown:
+                        shown.append(model_name)
+            ax.set_xlabel("Epoch")
+            ax.set_ylabel(f"{title} Loss")
+            ax.set_title(f"{title} Loss Comparison")
+            ax.grid(True, alpha=0.3)
+            ax.set_yscale('log')
+
+        _save_with_key(fig, out_path, _model_key(styles, shown))
 
 
 class MultiModelLossRolloutDiagnostic(Diagnostic):
@@ -1945,63 +2000,60 @@ class MultiModelLossRolloutDiagnostic(Diagnostic):
 
     def run(self, trajs, out_path, cadence):
         model_names = trajs.get("model_names", [])
+        title = "Per-step validation rollout loss"
+
+        def check(values, label):
+            values = np.asarray(values, dtype=float)
+            if values.ndim != 1 or values.size == 0:
+                raise ValueError(f"{label} has no per-step validation loss")
+            return values
+
         fig, ax = plt.subplots(figsize=(9, 5))
-        plotted = False
         if model_names:
-            results = trajs.get("model_results", {})
-            for model_name in model_names:
-                result = results.get(model_name)
-                if result is None:
-                    raise ValueError(
-                        f"Missing comparison results for model {model_name!r}"
-                    )
-                loss_by_step = np.asarray(
-                    result.get("validation_loss_rollout")
+            results = trajs["model_results"]
+            styles = _model_styles(results)
+            losses = {
+                name: check(results[name].get("validation_loss_rollout"), name)
+                for name in model_names
+            }
+            # A non-finite final loss means the rollout blew up
+            shown = [name for name in model_names if np.isfinite(losses[name][-1])]
+            zero_lines = {}  # one zero-model baseline per distinct loss function
+            for name in shown:
+                result, loss_by_step = results[name], losses[name]
+                line = _plot_model_line(
+                    ax, np.arange(1, loss_by_step.size + 1), loss_by_step, styles[name]
                 )
-                if loss_by_step.ndim != 1 or loss_by_step.size == 0:
-                    raise ValueError(
-                        f"Model {model_name!r} has no per-step validation loss"
-                    )
-                loss_name = result.get("loss_name", "configured loss")
-                model_line, = ax.plot(
-                    np.arange(1, loss_by_step.size + 1),
-                    loss_by_step,
-                    label=f"{model_name} ({loss_name})",
-                )
-                self._shade_std(
-                    ax, model_line, result.get("validation_loss_rollout_std")
-                )
-                zero_loss_by_step = result.get("zero_validation_loss_rollout")
-                if zero_loss_by_step is not None:
-                    zero_loss_by_step = np.asarray(zero_loss_by_step)
-                    if (
-                        zero_loss_by_step.ndim != 1
-                        or zero_loss_by_step.size != loss_by_step.size
-                    ):
-                        raise ValueError(
-                            f"Model {model_name!r} has invalid zero-model "
-                            "per-step validation loss"
-                        )
-                    zero_line, = ax.plot(
-                        np.arange(1, zero_loss_by_step.size + 1),
-                        zero_loss_by_step,
-                        color=model_line.get_color(),
-                        linestyle="--",
-                        label=f"zero ({model_name}; {loss_name})",
+                if styles[name].best:
+                    self._shade_std(ax, line, result.get("validation_loss_rollout_std"))
+                loss_name = str(result.get("loss_name", "configured loss"))
+                zero_loss = result.get("zero_validation_loss_rollout")
+                if zero_loss is not None and loss_name not in zero_lines:
+                    zero_loss = check(zero_loss, "zero model")
+                    zero_lines[loss_name], = ax.plot(
+                        np.arange(1, zero_loss.size + 1),
+                        zero_loss,
+                        color="black",
+                        linestyle=":",
+                        linewidth=1.8,
+                        zorder=4,
+                        label=f"zero closure (physics only, {loss_name})",
                     )
                     self._shade_std(
-                        ax, zero_line, result.get("zero_validation_loss_rollout_std")
+                        ax, zero_lines[loss_name],
+                        result.get("zero_validation_loss_rollout_std"),
                     )
-                plotted = True
+            title = _title_with_omissions(
+                title, len(model_names) - len(shown), len(model_names)
+            )
+            handles = [*_model_key(styles, shown), *zero_lines.values()]
         else:
             loss_by_step = trajs.get("loss_rollout")
             if loss_by_step is None:
                 print("No per-step validation loss available")
                 plt.close(fig)
                 return
-            loss_by_step = np.asarray(loss_by_step)
-            if loss_by_step.ndim != 1 or loss_by_step.size == 0:
-                raise ValueError("Per-step validation loss must be a non-empty 1D array")
+            loss_by_step = check(loss_by_step, "model")
             loss_name = trajs.get("loss_name", "configured loss")
             model_line, = ax.plot(
                 np.arange(1, loss_by_step.size + 1),
@@ -2009,40 +2061,25 @@ class MultiModelLossRolloutDiagnostic(Diagnostic):
                 label=str(loss_name),
             )
             self._shade_std(ax, model_line, trajs.get("loss_rollout_std"))
-            zero_loss_by_step = trajs.get("zero_loss_rollout")
-            if zero_loss_by_step is not None:
-                zero_loss_by_step = np.asarray(zero_loss_by_step)
-                if (
-                    zero_loss_by_step.ndim != 1
-                    or zero_loss_by_step.size != loss_by_step.size
-                ):
-                    raise ValueError(
-                        "Zero-model per-step validation loss must match "
-                        "the model loss shape"
-                    )
+            handles = [model_line]
+            zero_loss = trajs.get("zero_loss_rollout")
+            if zero_loss is not None:
+                zero_loss = check(zero_loss, "zero model")
                 zero_line, = ax.plot(
-                    np.arange(1, zero_loss_by_step.size + 1),
-                    zero_loss_by_step,
+                    np.arange(1, zero_loss.size + 1),
+                    zero_loss,
                     label=f"zero ({loss_name})",
                     linestyle="--",
                     color="C2",
                 )
                 self._shade_std(ax, zero_line, trajs.get("zero_loss_rollout_std"))
-            plotted = True
-
-        if not plotted:
-            plt.close(fig)
-            print("No model rollout predictions available")
-            return
+                handles.append(zero_line)
 
         ax.set_xlabel("Validation rollout step")
         ax.set_ylabel("Configured training loss")
-        ax.set_title("Per-step validation rollout loss")
+        ax.set_title(title)
         ax.grid(True, alpha=0.3)
-        ax.legend()
-        fig.tight_layout()
-        fig.savefig(out_path, dpi=150, bbox_inches="tight")
-        plt.close(fig)
+        _save_with_key(fig, out_path, handles)
 
 
 class MultiModelCorrelationRolloutDiagnostic(Diagnostic):
@@ -2062,8 +2099,10 @@ class MultiModelCorrelationRolloutDiagnostic(Diagnostic):
     def run(self, trajs, out_path, cadence):
         model_names = trajs.get("model_names", [])
         curves = []
+        styles = {}
         if model_names:
             results = trajs.get("model_results", {})
+            styles = _model_styles(results)
             zero_reference = None
             for model_name in model_names:
                 result = results.get(model_name)
@@ -2094,25 +2133,24 @@ class MultiModelCorrelationRolloutDiagnostic(Diagnostic):
                 )
 
         fig, ax = plt.subplots(figsize=(9, 5))
+        handles = _model_key(styles, model_names)
         for values, label, linestyle in curves:
-            kwargs = {"color": "black"} if linestyle == "--" else {}
-            ax.plot(
-                np.arange(1, values.size + 1),
-                values,
-                linestyle=linestyle,
-                label=label,
-                **kwargs,
+            steps = np.arange(1, values.size + 1)
+            if label in styles:
+                _plot_model_line(ax, steps, values, styles[label])
+                continue
+            kwargs = {"color": "black", "linestyle": ":", "linewidth": 1.8, "zorder": 4}
+            line, = ax.plot(
+                steps, values, label=label, **(kwargs if linestyle == "--" else {})
             )
+            handles.append(line)
         ax.axhline(1.0, color="k", linestyle=":", alpha=0.4)
         ax.set_xlabel("Validation rollout step")
         ax.set_ylabel("PV correlation with truth")
         ax.set_title("Per-step rollout correlation (layer-mean Pearson r)")
         ax.set_ylim(top=1.02)
         ax.grid(True, alpha=0.3)
-        ax.legend()
-        fig.tight_layout()
-        fig.savefig(out_path, dpi=150, bbox_inches="tight")
-        plt.close(fig)
+        _save_with_key(fig, out_path, handles)
 
 
 class ParetoValidationDiagnostic(Diagnostic):
@@ -2159,12 +2197,10 @@ class ParetoValidationDiagnostic(Diagnostic):
                 raise ValueError(
                     f"Model {model_name!r} has no per-step zero-model MAE baseline"
                 )
-            if not np.all(np.isfinite(model_mae)) or not np.all(
-                np.isfinite(zero_mae_rollout)
-            ):
-                raise ValueError(
-                    f"Model {model_name!r} has non-finite validation MAE values"
-                )
+            if not np.all(np.isfinite(model_mae)):
+                continue  # blew up, so it has no mean error to plot
+            if not np.all(np.isfinite(zero_mae_rollout)):
+                raise ValueError("The zero-model MAE baseline is non-finite")
             if zero_mae_rollout.size < training_horizon_steps:
                 raise ValueError(
                     f"Model {model_name!r} has only {zero_mae_rollout.size} "
@@ -2196,49 +2232,29 @@ class ParetoValidationDiagnostic(Diagnostic):
         xs = np.asarray(xs)
         ys = np.asarray(ys)
 
-        _scatter_by_architecture(
-            ax, xs, ys, labels, _architecture_styles(results)
-        )
+        if not labels:
+            plt.close(fig)
+            print("Every model rollout blew up; nothing to compare")
+            return
 
-        pareto_indices = [
-            i for i in range(len(xs))
-            if not any(
-                xs[j] <= xs[i]
-                and ys[j] >= ys[i]
-                and (xs[j] < xs[i] or ys[j] > ys[i])
-                for j in range(len(xs))
-                if j != i
-            )
-        ]
-        pareto_indices.sort(key=lambda i: xs[i])
-
-        ax.plot(
-            xs[pareto_indices],
-            ys[pareto_indices],
-            "--",
-            linewidth=2,
-            color="0.35",
-            zorder=2,
-            label="Pareto Front",
+        styles = _model_styles(results)
+        front = _pareto_front(xs, ys)
+        _scatter_models(ax, xs, ys, labels, styles, front)
+        front_line, = ax.plot(
+            xs[front], ys[front], "--", linewidth=1.5, color="0.35", zorder=2,
+            label="Pareto front",
         )
 
         ax.set_xlabel("Mean Validation MAE")
         ax.set_ylabel("Rollout Survival Time (steps)")
-
-        ax.set_title(
-            "Pareto Comparison: Error vs Survival Relative to Zero Model"
-        )
-
+        ax.set_title(_title_with_omissions(
+            "Pareto Comparison: Error vs Survival Relative to Zero Model",
+            len(results) - len(labels), len(results),
+        ))
         ax.grid(True, which="both", alpha=0.3)
-        ax.legend()
-
-        plt.tight_layout()
-        fig.savefig(
-            out_path,
-            dpi=150,
-            bbox_inches="tight",
+        _save_with_key(
+            fig, out_path, [*_model_key(styles, labels, scatter=True), front_line]
         )
-        plt.close(fig)
 
 
 class ParetoRolloutAccuracyDiagnostic(Diagnostic):
@@ -2273,9 +2289,8 @@ class ParetoRolloutAccuracyDiagnostic(Diagnostic):
             zero_correlation_reference,
             equal_nan=True,
         ):
-            raise ValueError(
-                "The explicit zero model does not match the physics-only zero rollout"
-            )
+            # Rounding differences grow over a long chaotic rollout, so only warn
+            print("Warning: the explicit zero model differs from the physics-only rollout")
         high_resolution_times = np.asarray(
             [
                 result["high_resolution_rollout_seconds"]
@@ -2297,10 +2312,7 @@ class ParetoRolloutAccuracyDiagnostic(Diagnostic):
                     f"Model {model_name!r} has an invalid rollout time"
                 )
             if not np.isfinite(correlation):
-                raise ValueError(
-                    f"Model {model_name!r} has a non-finite rollout correlation "
-                    "(the rollout probably blew up)"
-                )
+                continue  # blew up, so it has no correlation to plot
             if not np.isclose(
                 zero_correlation, zero_correlation_reference, equal_nan=True
             ):
@@ -2308,79 +2320,45 @@ class ParetoRolloutAccuracyDiagnostic(Diagnostic):
                     "Models must use the same zero-model correlation baseline"
                 )
             points.append((rollout_seconds, correlation, model_name))
-        points.append(
-            (high_resolution_seconds, 1.0, "High-resolution truth reference")
-        )
+        if not points:
+            print("Every model rollout blew up; nothing to compare")
+            return
 
-        points.sort(key=lambda point: point[0])
-        fig, ax = plt.subplots(figsize=(8, 6))
-        times = np.asarray([point[0] for point in points])
-        accuracy_scores = np.asarray([point[1] for point in points])
-        high_resolution_index = next(
-            i for i, point in enumerate(points)
-            if point[2] == "High-resolution truth reference"
+        fig, ax = plt.subplots(figsize=(9, 6))
+        labels = [name for _, _, name in points]
+        # The high-resolution reference goes last, after all the models
+        times = np.asarray([seconds for seconds, _, _ in points] + [high_resolution_seconds])
+        correlations = np.asarray([corr for _, corr, _ in points] + [1.0])
+        styles = _model_styles(results)
+        front = _pareto_front(times, correlations)
+        _scatter_models(
+            ax, times[:-1], correlations[:-1], labels, styles, front
         )
-        regular_indices = [
-            i for i in range(len(points)) if i != high_resolution_index
-        ]
-        _scatter_by_architecture(
-            ax,
-            times[regular_indices],
-            accuracy_scores[regular_indices],
-            [points[i][2] for i in regular_indices],
-            _architecture_styles(results),
+        reference = ax.scatter(
+            times[-1:], correlations[-1:], marker="*", s=180, color="black",
+            label="High-resolution truth reference", zorder=4,
         )
-        ax.scatter(
-            [times[high_resolution_index]],
-            [accuracy_scores[high_resolution_index]],
-            marker="*",
-            s=180,
-            color="black",
-            label="High-resolution truth reference",
-            zorder=3,
+        front_line, = ax.plot(
+            times[front], correlations[front], "--", linewidth=1.5, color="0.35",
+            zorder=2, label="Pareto front",
         )
-
-
-        pareto_indices = [
-            i for i in range(len(points))
-            if not any(
-                times[j] <= times[i]
-                and accuracy_scores[j] >= accuracy_scores[i]
-                and (
-                    times[j] < times[i]
-                    or accuracy_scores[j] > accuracy_scores[i]
-                )
-                for j in range(len(points))
-                if j != i
-            )
-        ]
-        pareto_indices.sort(key=lambda i: times[i])
-
-        ax.plot(
-            times[pareto_indices],
-            accuracy_scores[pareto_indices],
-            "--",
-            linewidth=2,
-            color="0.35",
-            zorder=2,
-            label="Pareto Front",
-        )
+        handles = [*_model_key(styles, labels, scatter=True), front_line, reference]
         if np.isfinite(zero_correlation_reference):
-            ax.axhline(
+            handles.append(ax.axhline(
                 zero_correlation_reference,
-                color="gray",
+                color="black",
                 linestyle=":",
-                label="Zero closure (physics only)",
-            )
+                label="zero closure (physics only)",
+            ))
         ax.set_xscale("log")
-        ax.set_xlabel("Mean rollout prediction time (seconds / trajectory)")
+        ax.set_xlabel("Rollout time (seconds / trajectory)")
         ax.set_ylabel("Rollout PV correlation with truth")
-        ax.set_title("Pareto Comparison: Rollout Latency vs Correlation")
+        ax.set_title(_title_with_omissions(
+            "Pareto Comparison: Model Speed vs Correlation",
+            len(results) - len(labels), len(results),
+        ))
         ax.grid(True, which="both", alpha=0.3)
-        ax.legend()
-        fig.tight_layout()
-        fig.savefig(out_path, dpi=150, bbox_inches="tight")
-        plt.close(fig)
+        _save_with_key(fig, out_path, handles)
 
 
 class MultiModelPVRolloutDiagnostic(Diagnostic):

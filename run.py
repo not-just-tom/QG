@@ -77,6 +77,9 @@ import gc
 # =========================================
 # Main loop to run from Command Line 
 # =========================================
+# Most models for which the comparison still draws the PV rollout and snapshot plots
+MAX_PV_COMPARISON_MODELS = 8
+
 # High-res rollout timings, shared by every model run in this process
 _HIGH_RES_SECONDS = {}
 
@@ -1125,11 +1128,12 @@ def main():
             "multi_loss",
             "loss_rollout",
             "correlation_rollout",
-            "pv_rollout",
-            "pv_final_snapshot",
             "pareto_validation",
             "pareto_rollout_accuracy",
         ]
+        # These draw a panel per model and layer, so are unreadable for big sweeps
+        if len(comparison_results) <= MAX_PV_COMPARISON_MODELS:
+            comparison_cfg.plotting.plot += ["pv_rollout", "pv_final_snapshot"]
         comparison_out = os.path.join(
             comparison_cfg.filepaths.out_dir,
             "model_comparison",
