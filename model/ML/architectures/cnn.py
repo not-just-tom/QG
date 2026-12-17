@@ -23,7 +23,7 @@ class SpatialBatchNorm(eqx.Module):
 
 
 class CNN(eqx.Module):
-    """Eight-layer fully convolutional closure."""
+    """Fully convolutional closure; the defaults follow Ross et al. (2023)."""
 
     layers: list
     constrain_output_mean: bool
@@ -39,20 +39,14 @@ class CNN(eqx.Module):
         cfg=None,
         **kwargs,
     ):
-        if nlayers != 8:
-            raise ValueError("nlayers must be 8")
-        if kernel_size < 1 or kernel_size % 2 == 0:
-            raise ValueError("kernel_size must be a positive odd integer")
-
         in_channels = cfg.params.nz if cfg is not None else 1
         out_channels = in_channels
-        widths = (128, 64, 32, 32, 32, 32, 32, out_channels)
+        # 128 and 64 channels, then 32 for every further hidden layer
+        widths = ((128, 64) + (32,) * nlayers)[:nlayers - 1] + (out_channels,)
         keys = jax.random.split(key, len(widths))
         layers = []
 
-        if not isinstance(activation, str) or activation.lower() != "relu":
-            raise ValueError("CNN activation must be 'relu'")
-        act = eqx.nn.Lambda(jax.nn.relu)
+        act = eqx.nn.Lambda(getattr(jax.nn, activation.lower()))
 
         for i, out_ch in enumerate(widths):
             in_ch = in_channels if i == 0 else widths[i - 1]

@@ -202,14 +202,19 @@ class SteppedModel:
             stepper_state.state
         )
 
-    def spinup(self, init_states, spinup_count):
+    def spinup(self, init_states, spinup_count, forcing_keys=None):
+        """Spin up a batch of states. `forcing_keys` (one per state) default to
+        keys derived from the model seed, so are the same on every call."""
         batch_size = init_states.qh.shape[0]
         seed = self.model.seed
 
-        keys = jax.random.split(
-            jax.random.PRNGKey(int(seed)),
-            batch_size,
-        )
+        if forcing_keys is None:
+            keys = jax.random.split(
+                jax.random.PRNGKey(int(seed)),
+                batch_size,
+            )
+        else:
+            keys = forcing_keys
         init_states = jax.vmap(
                 self.initialise_stepper_state,
                 in_axes=(0, 0),

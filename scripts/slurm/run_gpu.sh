@@ -20,5 +20,5 @@ cd $SLURM_SUBMIT_DIR
 OUTDIR=$SLURM_SUBMIT_DIR/outputs/${SLURM_JOB_ID}
 mkdir -p logs "${OUTDIR}"
 mkdir -p $OUTDIR
-python run.py --config config/default.yaml --outdir $OUTDIR
+python run.py --config config/default.yaml --outdir $OUTDIR --quick
 
