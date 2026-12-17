@@ -136,67 +136,120 @@ def rollout_correlation(pred, truth):
 _ARCHITECTURE_MARKERS = ["o", "s", "^", "D", "v", "P", "X", "<", ">", "h", "p", "8"]
 
 
-def _architecture_styles(results):
+def _architecture_styles(results, model_names=None):
     """Give every architecture type its own colour and marker.
 
-    Returns ``{model_name: (architecture, colour, marker, variant_label)}``.
-    The variant label is the model name minus its architecture prefix (e.g.
-    the sweep settings), or "" when the name is just the architecture.
+    Returns ``{model_name: (architecture, colour, marker)}``. Variants of one
+    architecture share a style; their parameters are deliberately not shown.
     """
-    architectures = []
-    for model_name, result in results.items():
-        architecture = str(result.get("model_type") or model_name)
-        if architecture not in architectures:
-            architectures.append(architecture)
-    styles = {}
-    for model_name, result in results.items():
-        architecture = str(result.get("model_type") or model_name)
-        index = architectures.index(architecture)
-        variant = (
-            model_name[len(architecture):].strip(" _-")
-            if model_name.startswith(architecture)
-            else model_name
-        )
-        styles[model_name] = (
+    names = list(results if model_names is None else model_names)
+    types = {
+        name: str((results.get(name) or {}).get("model_type") or name)
+        for name in names
+    }
+    order = list(dict.fromkeys(types.values()))
+    return {
+        name: (
             architecture,
-            f"C{index % 10}",
-            _ARCHITECTURE_MARKERS[index % len(_ARCHITECTURE_MARKERS)],
-            variant,
+            f"C{order.index(architecture) % 10}",
+            _ARCHITECTURE_MARKERS[
+                order.index(architecture) % len(_ARCHITECTURE_MARKERS)
+            ],
         )
-    return styles
+        for name, architecture in types.items()
+    }
+
+
+def _legend_once(ax, label):
+    """Return ``label`` the first time it is used on ``ax``, then hide it."""
+    return "_nolegend_" if label in ax.get_legend_handles_labels()[1] else label
 
 
 def _scatter_by_architecture(ax, xs, ys, model_names, styles):
-    """Scatter models with one legend entry per architecture, labelling variants."""
-    by_architecture = {}
+    """Scatter models with one legend entry per architecture."""
     for x, y, model_name in zip(xs, ys, model_names):
-        architecture, colour, marker, variant = styles[model_name]
-        by_architecture.setdefault(architecture, (colour, marker, []))[2].append(
-            (x, y, variant)
-        )
-    for architecture, (colour, marker, members) in by_architecture.items():
+        architecture, colour, marker = styles[model_name]
         ax.scatter(
-            [x for x, _, _ in members],
-            [y for _, y, _ in members],
+            [x],
+            [y],
             s=80,
             alpha=0.85,
             color=colour,
             marker=marker,
             edgecolors="black",
             linewidths=0.5,
-            label=f"{architecture} ({len(members)})" if len(members) > 1 else architecture,
+            label=_legend_once(ax, architecture),
             zorder=3,
         )
-        for x, y, variant in members:
-            if variant:
-                ax.annotate(
-                    variant,
-                    (x, y),
-                    xytext=(5, 5),
-                    textcoords="offset points",
-                    fontsize=7,
-                    color=colour,
-                )
+
+
+# A rollout is no longer drawn once its error exceeds this multiple of the best.
+_DIVERGENCE_FACTOR = 10.0
+
+
+def _divergence_cutoffs(curves):
+    """Find where each error curve stops being worth plotting.
+
+    The best value is the lowest peak error of any curve that stays finite. It
+    is one number for the whole rollout, not a per-step minimum: first-step
+    errors are tiny and can differ tenfold between perfectly stable models.
+
+    Returns ``(cutoffs, ceiling)``; curve ``i`` is drawn for its first
+    ``cutoffs[i]`` steps, i.e. until it is non-finite or above ``ceiling``.
+    """
+    curves = [np.asarray(curve, dtype=float) for curve in curves]
+    peaks = [c.max() for c in curves if c.size and np.all(np.isfinite(c))]
+    ceiling = _DIVERGENCE_FACTOR * min(peaks) if peaks else np.inf
+    cutoffs = []
+    for curve in curves:
+        diverged = ~(np.isfinite(curve) & (curve <= ceiling))
+        cutoffs.append(int(np.argmax(diverged)) if diverged.any() else curve.size)
+    return cutoffs, ceiling
+
+
+def _mae_cutoffs(results):
+    """Cutoffs from per-step MAE, which is comparable across architectures.
+
+    Returns ``({model_name: cutoff}, zero_cutoff, ceiling)``. Models without a
+    per-step MAE are left out, and ``zero_cutoff`` may be None.
+    """
+    names = [
+        name for name, result in results.items()
+        if result.get("validation_mae_rollout") is not None
+    ]
+    curves = [results[name]["validation_mae_rollout"] for name in names]
+    zero = next(
+        (
+            result["zero_validation_mae_rollout"]
+            for result in results.values()
+            if result.get("zero_validation_mae_rollout") is not None
+        ),
+        None,
+    )
+    cutoffs, ceiling = _divergence_cutoffs(
+        curves + ([zero] if zero is not None else [])
+    )
+    return (
+        dict(zip(names, cutoffs)),
+        cutoffs[-1] if zero is not None else None,
+        ceiling,
+    )
+
+
+def _blank_after_cutoff(prediction, cutoff):
+    """Copy a (time, ...) rollout with every step from ``cutoff`` on set to NaN."""
+    if cutoff is None or cutoff >= prediction.shape[0]:
+        return prediction
+    prediction = np.array(prediction, dtype=float)
+    prediction[cutoff:] = np.nan
+    return prediction
+
+
+def _pv_cmap():
+    """PV colour map that draws stopped (NaN) rollouts as plain grey."""
+    cmap = plt.get_cmap("RdBu_r").copy()
+    cmap.set_bad("0.85")
+    return cmap
 
 
 # ============================================================
@@ -1807,18 +1860,24 @@ class MultiModelComparisonDiagnostic(Diagnostic):
         # Left plot: KE spectra
         ax.loglog(k[1:], E_truth_avg[1:], label="Truth", color="black", linewidth=2)
         
-        colors = plt.cm.tab10(np.linspace(0, 1, len(model_names)))
-        
-        for i, model_name in enumerate(model_names):
+        results = trajs.get("model_results", {})
+        styles = _architecture_styles(results, model_names)
+        cutoffs, _, _ = _mae_cutoffs(results)
+
+        for model_name in model_names:
             pred_key = f"pred_{model_name}"
             q_pred = trajs.get(pred_key)
-            
+
             if q_pred is not None:
-                q_pred = np.asarray(q_pred)
+                # Average diverged rollouts over the steps before they diverged
+                q_pred = np.asarray(q_pred)[..., :cutoffs.get(model_name), :, :, :]
+                if q_pred.shape[-4] == 0:
+                    continue
                 _, E_pred_avg = compute_avg_spectrum(q_pred)
-                
-                ax.loglog(k[1:], E_pred_avg[1:], label=model_name, 
-                         color=colors[i], linestyle='--', alpha=0.8)
+
+                architecture, colour, _ = styles[model_name]
+                ax.loglog(k[1:], E_pred_avg[1:], label=_legend_once(ax, architecture),
+                         color=colour, linestyle='--', alpha=0.8)
 
         ax.axvline(
             k_damping,
@@ -1875,11 +1934,12 @@ class MultiModelLossDiagnostic(Diagnostic):
         
         fig, axes = plt.subplots(1, 2, figsize=(14, 5))
         
-        colors = plt.cm.tab10(np.linspace(0, 1, len(model_names)))
-        
+        styles = _architecture_styles(trajs.get("model_results", {}), model_names)
+
         # Left plot: Training loss
         ax = axes[0]
-        for i, model_name in enumerate(model_names):
+        for model_name in model_names:
+            architecture, colour, _ = styles[model_name]
             loss_key = f"loss_history_{model_name}"
             losses = trajs.get(loss_key, {})
             
@@ -1887,7 +1947,7 @@ class MultiModelLossDiagnostic(Diagnostic):
                 train = np.asarray(losses.get("train", []))
                 if train.size:
                     ax.plot(np.arange(1, len(train) + 1), train, 
-                           label=model_name, color=colors[i], alpha=0.8)
+                           label=_legend_once(ax, architecture), color=colour, alpha=0.8)
         
         ax.set_xlabel("Epoch")
         ax.set_ylabel("Training Loss")
@@ -1898,7 +1958,8 @@ class MultiModelLossDiagnostic(Diagnostic):
         
         # Right plot: Test loss
         ax = axes[1]
-        for i, model_name in enumerate(model_names):
+        for model_name in model_names:
+            architecture, colour, _ = styles[model_name]
             loss_key = f"loss_history_{model_name}"
             losses = trajs.get(loss_key, {})
             
@@ -1906,7 +1967,7 @@ class MultiModelLossDiagnostic(Diagnostic):
                 test = np.asarray(losses.get("test", []))
                 if test.size:
                     ax.plot(np.arange(1, len(test) + 1), test, 
-                           label=model_name, color=colors[i], alpha=0.8)
+                           label=_legend_once(ax, architecture), color=colour, alpha=0.8)
         
         ax.set_xlabel("Epoch")
         ax.set_ylabel("Test Loss")
@@ -1920,6 +1981,36 @@ class MultiModelLossDiagnostic(Diagnostic):
         plt.close(fig)
 
 
+def _check_rollout_curve(values, size, label):
+    """Validate a per-step curve, optionally against an expected length."""
+    values = np.asarray(values, dtype=float)
+    if values.ndim != 1 or values.size == 0:
+        raise ValueError(f"{label} has no per-step values")
+    if size is not None and values.size != size:
+        raise ValueError(f"{label} per-step length does not match")
+    return values
+
+
+def _plot_rollout_curves(ax, curves):
+    """Draw ``(values, cutoff, label, colour, linestyle)`` curves.
+
+    Each curve stops at its cutoff, but the axis still spans the full rollout.
+    """
+    for values, cutoff, label, colour, linestyle in curves:
+        ax.plot(
+            np.arange(1, cutoff + 1),
+            values[:cutoff],
+            color=colour,
+            linestyle=linestyle,
+            label=_legend_once(ax, label),
+        )
+        if cutoff < values.size:
+            print(f"{label}: diverged, plotted to step {cutoff} of {values.size}")
+    n_steps = max(values.size for values, *_ in curves)
+    if n_steps > 1:
+        ax.set_xlim(1, n_steps)
+
+
 class MultiModelLossRolloutDiagnostic(Diagnostic):
     """Compare per-step validation loss using each model's training objective."""
     name = "loss_rollout"
@@ -1927,88 +2018,67 @@ class MultiModelLossRolloutDiagnostic(Diagnostic):
 
     def run(self, trajs, out_path, cadence):
         model_names = trajs.get("model_names", [])
-        fig, ax = plt.subplots(figsize=(9, 5))
-        plotted = False
+        # Losses are only comparable with each other when they share an
+        # objective, so the divergence cutoff is applied per loss name.
+        groups = {}
         if model_names:
             results = trajs.get("model_results", {})
+            styles = _architecture_styles(results, model_names)
+            loss_names = {
+                result.get("loss_name") for result in results.values()
+            }
+            zeros_drawn = set()
             for model_name in model_names:
                 result = results.get(model_name)
                 if result is None:
                     raise ValueError(
                         f"Missing comparison results for model {model_name!r}"
                     )
-                loss_by_step = np.asarray(
-                    result.get("validation_loss_rollout")
+                architecture, colour, _ = styles[model_name]
+                loss_name = result.get("loss_name")
+                group = groups.setdefault(loss_name, [])
+                loss = _check_rollout_curve(
+                    result.get("validation_loss_rollout"), None, model_name
                 )
-                if loss_by_step.ndim != 1 or loss_by_step.size == 0:
-                    raise ValueError(
-                        f"Model {model_name!r} has no per-step validation loss"
-                    )
-                loss_name = result.get("loss_name", "configured loss")
-                model_line, = ax.plot(
-                    np.arange(1, loss_by_step.size + 1),
-                    loss_by_step,
-                    label=f"{model_name} ({loss_name})",
-                )
-                zero_loss_by_step = result.get("zero_validation_loss_rollout")
-                if zero_loss_by_step is not None:
-                    zero_loss_by_step = np.asarray(zero_loss_by_step)
-                    if (
-                        zero_loss_by_step.ndim != 1
-                        or zero_loss_by_step.size != loss_by_step.size
-                    ):
-                        raise ValueError(
-                            f"Model {model_name!r} has invalid zero-model "
-                            "per-step validation loss"
-                        )
-                    ax.plot(
-                        np.arange(1, zero_loss_by_step.size + 1),
-                        zero_loss_by_step,
-                        color=model_line.get_color(),
-                        linestyle="--",
-                        label=f"zero ({model_name}; {loss_name})",
-                    )
-                plotted = True
+                group.append((loss, architecture, colour, "-"))
+                zero_loss = result.get("zero_validation_loss_rollout")
+                if zero_loss is not None and loss_name not in zeros_drawn:
+                    zeros_drawn.add(loss_name)
+                    group.append((
+                        _check_rollout_curve(zero_loss, loss.size, "zero model"),
+                        "zero",
+                        # With mixed objectives, tie each baseline to its model
+                        "black" if len(loss_names) == 1 else colour,
+                        "--",
+                    ))
         else:
-            loss_by_step = trajs.get("loss_rollout")
-            if loss_by_step is None:
+            loss = trajs.get("loss_rollout")
+            if loss is None:
                 print("No per-step validation loss available")
-                plt.close(fig)
                 return
-            loss_by_step = np.asarray(loss_by_step)
-            if loss_by_step.ndim != 1 or loss_by_step.size == 0:
-                raise ValueError("Per-step validation loss must be a non-empty 1D array")
-            loss_name = trajs.get("loss_name", "configured loss")
-            ax.plot(
-                np.arange(1, loss_by_step.size + 1),
-                loss_by_step,
-                label=str(loss_name),
+            loss = _check_rollout_curve(loss, None, "model")
+            group = groups.setdefault(None, [(loss, "model", "C0", "-")])
+            zero_loss = trajs.get("zero_loss_rollout")
+            if zero_loss is not None:
+                group.append((
+                    _check_rollout_curve(zero_loss, loss.size, "zero model"),
+                    "zero",
+                    "black",
+                    "--",
+                ))
+
+        curves = []
+        for group in groups.values():
+            cutoffs, _ = _divergence_cutoffs([values for values, *_ in group])
+            curves.extend(
+                (values, cutoff, *style)
+                for (values, *style), cutoff in zip(group, cutoffs)
             )
-            zero_loss_by_step = trajs.get("zero_loss_rollout")
-            if zero_loss_by_step is not None:
-                zero_loss_by_step = np.asarray(zero_loss_by_step)
-                if (
-                    zero_loss_by_step.ndim != 1
-                    or zero_loss_by_step.size != loss_by_step.size
-                ):
-                    raise ValueError(
-                        "Zero-model per-step validation loss must match "
-                        "the model loss shape"
-                    )
-                ax.plot(
-                    np.arange(1, zero_loss_by_step.size + 1),
-                    zero_loss_by_step,
-                    label=f"zero ({loss_name})",
-                    linestyle="--",
-                    color="C2",
-                )
-            plotted = True
 
-        if not plotted:
-            plt.close(fig)
-            print("No model rollout predictions available")
-            return
+        curves.sort(key=lambda curve: curve[-1] == "--")  # baselines last
 
+        fig, ax = plt.subplots(figsize=(9, 5))
+        _plot_rollout_curves(ax, curves)
         ax.set_xlabel("Validation rollout step")
         ax.set_ylabel("Configured training loss")
         ax.set_title("Per-step validation rollout loss")
@@ -2020,63 +2090,61 @@ class MultiModelLossRolloutDiagnostic(Diagnostic):
 
 
 class MultiModelCorrelationRolloutDiagnostic(Diagnostic):
-    """Per-step PV correlation with truth (Ross et al. 2023 correlation scorer)."""
+    """Per-step PV correlation with truth (Ross et al. 2023 correlation scorer).
+
+    Correlation is bounded, so curves stop where the model's error diverges.
+    """
     name = "correlation_rollout"
     output = "png"
-
-    @staticmethod
-    def _check(values, reference, label):
-        values = np.asarray(values, dtype=float)
-        if values.ndim != 1 or values.size == 0:
-            raise ValueError(f"{label} has no per-step correlation")
-        if reference is not None and values.size != reference.size:
-            raise ValueError(f"{label} per-step correlation length does not match")
-        return values
 
     def run(self, trajs, out_path, cadence):
         model_names = trajs.get("model_names", [])
         curves = []
+        zero_corr = None
         if model_names:
             results = trajs.get("model_results", {})
-            zero_reference = None
+            styles = _architecture_styles(results, model_names)
+            cutoffs, zero_cutoff, _ = _mae_cutoffs(results)
             for model_name in model_names:
                 result = results.get(model_name)
                 if result is None:
                     raise ValueError(
                         f"Missing comparison results for model {model_name!r}"
                     )
-                corr = self._check(
+                corr = _check_rollout_curve(
                     result.get("validation_correlation_rollout"), None, model_name
                 )
-                curves.append((corr, model_name, "-"))
-                zero_corr = result.get("zero_validation_correlation_rollout")
-                if zero_corr is not None and zero_reference is None:
-                    zero_reference = self._check(zero_corr, corr, "zero model")
-            if zero_reference is not None:
-                curves.append((zero_reference, "zero (physics only)", "--"))
+                architecture, colour, _ = styles[model_name]
+                curves.append(
+                    (corr, cutoffs.get(model_name, corr.size), architecture, colour, "-")
+                )
+                if zero_corr is None:
+                    zero_corr = result.get("zero_validation_correlation_rollout")
         else:
             corr = trajs.get("correlation_rollout")
             if corr is None:
                 print("No per-step rollout correlation available")
                 return
-            corr = self._check(corr, None, "model")
-            curves.append((corr, "model", "-"))
+            corr = _check_rollout_curve(corr, None, "model")
+            errors = [
+                trajs[key] for key in ("loss_rollout", "zero_loss_rollout")
+                if trajs.get(key) is not None
+            ]
+            cutoff, zero_cutoff = corr.size, None
+            if len(errors) == 2:
+                (cutoff, zero_cutoff), _ = _divergence_cutoffs(errors)
+            curves.append((corr, cutoff, "model", "C0", "-"))
             zero_corr = trajs.get("zero_correlation_rollout")
-            if zero_corr is not None:
-                curves.append(
-                    (self._check(zero_corr, corr, "zero model"), "zero (physics only)", "--")
-                )
+        if zero_corr is not None:
+            zero_corr = _check_rollout_curve(
+                zero_corr, curves[0][0].size, "zero model"
+            )
+            if zero_cutoff is None:
+                zero_cutoff = zero_corr.size
+            curves.append((zero_corr, zero_cutoff, "zero", "black", "--"))
 
         fig, ax = plt.subplots(figsize=(9, 5))
-        for values, label, linestyle in curves:
-            kwargs = {"color": "black"} if linestyle == "--" else {}
-            ax.plot(
-                np.arange(1, values.size + 1),
-                values,
-                linestyle=linestyle,
-                label=label,
-                **kwargs,
-            )
+        _plot_rollout_curves(ax, curves)
         ax.axhline(1.0, color="k", linestyle=":", alpha=0.4)
         ax.set_xlabel("Validation rollout step")
         ax.set_ylabel("PV correlation with truth")
@@ -2108,6 +2176,7 @@ class ParetoValidationDiagnostic(Diagnostic):
         labels = []
         zero_baseline_rollout = None
         training_horizon_steps = None
+        _, _, mae_ceiling = _mae_cutoffs(results)
 
         for model_name, result in results.items():
             model_mae = np.asarray(result.get("validation_mae_rollout"))
@@ -2133,12 +2202,6 @@ class ParetoValidationDiagnostic(Diagnostic):
                 raise ValueError(
                     f"Model {model_name!r} has no per-step zero-model MAE baseline"
                 )
-            if not np.all(np.isfinite(model_mae)) or not np.all(
-                np.isfinite(zero_mae_rollout)
-            ):
-                raise ValueError(
-                    f"Model {model_name!r} has non-finite validation MAE values"
-                )
             if zero_mae_rollout.size < training_horizon_steps:
                 raise ValueError(
                     f"Model {model_name!r} has only {zero_mae_rollout.size} "
@@ -2149,21 +2212,30 @@ class ParetoValidationDiagnostic(Diagnostic):
             zero_baseline = float(
                 np.max(zero_mae_rollout[:training_horizon_steps])
             )
+            if not np.isfinite(zero_baseline):
+                raise ValueError(
+                    "The zero model is non-finite within the training horizon"
+                )
             if zero_baseline_rollout is None:
                 zero_baseline_rollout = zero_mae_rollout
             elif (
                 zero_mae_rollout.shape != zero_baseline_rollout.shape
-                or not np.allclose(zero_mae_rollout, zero_baseline_rollout)
+                or not np.allclose(
+                    zero_mae_rollout, zero_baseline_rollout, equal_nan=True
+                )
             ):
                 raise ValueError(
                     "Models must use the same zero-model validation baseline"
                 )
+            failed = ~(model_mae <= zero_baseline)  # NaN counts as failed
             survival_steps = int(
-                np.argmax(model_mae > zero_baseline)
-                if np.any(model_mae > zero_baseline)
-                else model_mae.size
+                np.argmax(failed) if failed.any() else model_mae.size
             )
-            xs.append(float(np.mean(model_mae)))
+            # Diverged steps score the ceiling, so a model that blows up stays
+            # on the plot but is still penalised for every step it lost.
+            xs.append(float(np.mean(np.minimum(
+                np.where(np.isfinite(model_mae), model_mae, np.inf), mae_ceiling
+            ))))
             ys.append(survival_steps)
             labels.append(model_name)
 
@@ -2230,6 +2302,24 @@ class ParetoRolloutAccuracyDiagnostic(Diagnostic):
             print("No model results available")
             return
 
+        cutoffs, zero_cutoff, _ = _mae_cutoffs(results)
+
+        def score(label, pooled, per_step, cutoff):
+            """Pooled correlation, or the per-step mean if the rollout diverged.
+
+            Pooling over time is undefined (NaN) or swamped by a few huge fields
+            once a rollout diverges, so average its per-step correlation instead
+            and let every step after the cutoff count as 0.
+            """
+            per_step = np.nan_to_num(np.asarray(per_step, dtype=float))
+            if cutoff is None:
+                cutoff = per_step.size
+            if cutoff >= per_step.size and np.isfinite(pooled):
+                return pooled
+            value = float(per_step[:cutoff].sum() / per_step.size)
+            print(f"{label}: diverged, using mean per-step correlation {value:.3f}")
+            return value
+
         points = []
         zero_result = next(
             (
@@ -2270,18 +2360,25 @@ class ParetoRolloutAccuracyDiagnostic(Diagnostic):
                 raise ValueError(
                     f"Model {model_name!r} has an invalid rollout time"
                 )
-            if not np.isfinite(correlation):
-                raise ValueError(
-                    f"Model {model_name!r} has a non-finite rollout correlation "
-                    "(the rollout probably blew up)"
-                )
             if not np.isclose(
                 zero_correlation, zero_correlation_reference, equal_nan=True
             ):
                 raise ValueError(
                     "Models must use the same zero-model correlation baseline"
                 )
+            correlation = score(
+                model_name,
+                correlation,
+                result["validation_correlation_rollout"],
+                cutoffs.get(model_name),
+            )
             points.append((rollout_seconds, correlation, model_name))
+        zero_correlation_reference = score(
+            "zero",
+            zero_correlation_reference,
+            next(iter(results.values()))["zero_validation_correlation_rollout"],
+            zero_cutoff,
+        )
         points.append(
             (high_resolution_seconds, 1.0, "High-resolution truth reference")
         )
@@ -2313,7 +2410,6 @@ class ParetoRolloutAccuracyDiagnostic(Diagnostic):
             label="High-resolution truth reference",
             zorder=3,
         )
-
 
         pareto_indices = [
             i for i in range(len(points))
@@ -2365,14 +2461,17 @@ class MultiModelPVRolloutDiagnostic(Diagnostic):
     def run(self, trajs, out_path, cadence):
         truth = _prepare_array(_sanitize_numeric_array(trajs.get("truth")))
         model_names = trajs.get("model_names", [])
+        results = trajs.get("model_results", {})
+        styles = _architecture_styles(results, model_names)
+        cutoffs, _, _ = _mae_cutoffs(results)
         predictions = {}
         if truth is not None:
             for model_name in model_names:
-                prediction = _prepare_array(
-                    _sanitize_numeric_array(trajs.get(f"pred_{model_name}"))
-                )
+                prediction = trajs.get(f"pred_{model_name}")
                 if prediction is not None:
-                    predictions[model_name] = prediction
+                    predictions[model_name] = _blank_after_cutoff(
+                        np.asarray(prediction), cutoffs.get(model_name)
+                    )
 
         if truth is None or not predictions:
             print("No comparable model PV rollouts available")
@@ -2400,7 +2499,7 @@ class MultiModelPVRolloutDiagnostic(Diagnostic):
         for layer in range(n_layers):
             panels.append((f"Truth, layer {layer}", truth[:, layer]))
             panels.extend(
-                (f"{name}, layer {layer}", prediction[:, layer])
+                (f"{styles[name][0]}, layer {layer}", prediction[:, layer])
                 for name, prediction in predictions.items()
             )
 
@@ -2420,7 +2519,7 @@ class MultiModelPVRolloutDiagnostic(Diagnostic):
             image = ax.imshow(
                 trajectory[0],
                 origin="lower",
-                cmap="RdBu_r",
+                cmap=_pv_cmap(),
                 vmin=-scale,
                 vmax=scale,
                 animated=True,
@@ -2466,14 +2565,17 @@ class MultiModelPVFinalSnapshotDiagnostic(Diagnostic):
     def run(self, trajs, out_path, cadence):
         truth = _prepare_array(_sanitize_numeric_array(trajs.get("truth")))
         model_names = trajs.get("model_names", [])
+        results = trajs.get("model_results", {})
+        styles = _architecture_styles(results, model_names)
+        cutoffs, _, _ = _mae_cutoffs(results)
         predictions = {}
         if truth is not None:
             for model_name in model_names:
-                prediction = _prepare_array(
-                    _sanitize_numeric_array(trajs.get(f"pred_{model_name}"))
-                )
+                prediction = trajs.get(f"pred_{model_name}")
                 if prediction is not None:
-                    predictions[model_name] = prediction
+                    predictions[model_name] = _blank_after_cutoff(
+                        np.asarray(prediction), cutoffs.get(model_name)
+                    )
 
         if truth is None or not predictions:
             print("No comparable model PV rollouts available")
@@ -2502,7 +2604,7 @@ class MultiModelPVFinalSnapshotDiagnostic(Diagnostic):
         for layer in range(n_layers):
             panels.append((f"Truth, layer {layer}", truth[final_step, layer]))
             panels.extend(
-                (f"{name}, layer {layer}", prediction[final_step, layer])
+                (f"{styles[name][0]}, layer {layer}", prediction[final_step, layer])
                 for name, prediction in predictions.items()
             )
 
@@ -2521,7 +2623,7 @@ class MultiModelPVFinalSnapshotDiagnostic(Diagnostic):
             image = ax.imshow(
                 snapshot,
                 origin="lower",
-                cmap="RdBu_r",
+                cmap=_pv_cmap(),
                 vmin=-scale,
                 vmax=scale,
             )
