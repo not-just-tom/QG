@@ -10,14 +10,15 @@ filepaths:
 zonostrophy:
   regime: weakly_zonostrophic
   presets:
-    strongly_zonostrophic: # R_beta = 3 (k_Rh = 3, k_eps = 9, k_fr = 0.025)
-      epsilon: 4.56e-13
-      drag: 2.91e-9
+    # Single-layer (nz: 1) values; scales in domain modes, with beta and U = sqrt(epsilon/drag) fixed
+    strongly_zonostrophic: # R_beta = 3 (k_Rh = 4.5, k_beta = 13.5, k_fr = 0.018)
+      epsilon: 2.27e-13
+      drag: 1.45e-9
       kmin: 7
       kmax: 8
-    weakly_zonostrophic: # R_beta = 1.5 (k_Rh = 3, k_eps = 4.5, k_fr = 0.79)
-      epsilon: 1.46e-11
-      drag: 9.33e-8
+    weakly_zonostrophic: # R_beta = 1.4 (k_Rh = 4.5, k_beta = 6.3, k_fr = 0.84)
+      epsilon: 1.03e-11
+      drag: 6.57e-8
       kmin: 7
       kmax: 8
 
@@ -28,7 +29,7 @@ params:
   Lx: 1000000
   beta: 1e-11
   n_jets: 3 # number of east-west jets (not the backward moving ones too)
-  nz: 2
+  nz: 1
   Ld: 3000 # deformation radius
   # Stochastic forcing parameters
   kmin: ${zonostrophy.presets.${zonostrophy.regime}.kmin} # forcing-mode bounds
@@ -36,7 +37,7 @@ params:
   epsilon: ${zonostrophy.presets.${zonostrophy.regime}.epsilon}
   # multi-layer model parameters (only used if nz>1)
   Lz: 500 # depth of top layer. 
-  drag: ${zonostrophy.presets.${zonostrophy.regime}.drag} # Ekman drag coeff (bottom layer only)
+  drag: ${zonostrophy.presets.${zonostrophy.regime}.drag} # Ekman drag coeff (bottom layer only when nz: 2)
   # Hyperviscosity -nu del^(2n) q, both layers, integrated exactly each step.
   hypervisc_order: 2     # n: 2 = biharmonic, 4 = del^8 (more scale-selective); 0 disables
   hypervisc_tau: 0   # e-folding time (s) at the hr_nx Nyquist wavenumber; 0 disables
