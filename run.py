@@ -59,7 +59,7 @@ from model.ML.generate_data import generate_train_data, generate_validation, ext
 from model.ML.utils.dataloading import find_existing_closure, find_existing_data, ZarrDataLoader, checkpointer, prefetch_generator
 from model.utils.logging import configure_logging
 from model.utils.plotting import find_output_dir, gif_that, Plotter
-from model.utils.diagnostics import rollout_correlation
+from model.utils.diagnostics import rollout_correlation, mean_ke_spectrum
 from model.core.steppers import SteppedModel, AB3Stepper, CNABStepper
 from model.core.model import QGM
 from model.core.scales import zonostrophy_diagnostics
@@ -77,6 +77,30 @@ import gc
 # =========================================
 # Main loop to run from Command Line 
 # =========================================
+def count_parameters(closure):
+    """Trainable real-valued parameters (a complex weight counts as two)."""
+    return int(sum(
+        leaf.size * (2 if jnp.iscomplexobj(leaf) else 1)
+        for leaf in jax.tree_util.tree_leaves(eqx.filter(closure, eqx.is_inexact_array))
+    ))
+
+
+def estimate_train_samples(
+    recorded, n_recorded_epochs, n_epochs, n_train, nsteps, window_curriculums, steps_per_curriculum
+):
+    """Training snapshots used in each epoch, estimated from the curriculum where
+    not recorded (checkpoints from before this was tracked)."""
+    estimates = []
+    for epoch in range(n_recorded_epochs):
+        value = recorded[epoch] if epoch < len(recorded) else float('nan')
+        if not np.isfinite(value):
+            curriculum = window_curriculums[min(epoch // n_epochs, len(window_curriculums) - 1)]
+            batch_steps = curriculum * steps_per_curriculum
+            value = n_train * (nsteps // batch_steps) * batch_steps
+        estimates.append(float(value))
+    return estimates
+
+
 # Most models for which the comparison still draws the PV rollout and snapshot plots
 MAX_PV_COMPARISON_MODELS = 8
 
@@ -472,6 +496,7 @@ def run(cfg, quick=False):
     test_mean_losses = []
     zero_mean_losses = []
     zero_train_mean_losses = []
+    train_samples = []  # training snapshots (low-res steps) used in each epoch
     try:
         if 'loaded_loss_history' in locals() and loaded_loss_history is not None and ckpt_meta is not None:
             saved_epoch = int(ckpt_meta.get('epoch', 0))
@@ -484,6 +509,7 @@ def run(cfg, quick=False):
                 test_mean_losses = loaded_test
                 zero_mean_losses = loaded_zero
                 zero_train_mean_losses = loaded_zero_train
+                train_samples = list(loaded_loss_history.get('train_samples', []))
                 logger.info(f"Loaded existing loss history: {len(train_mean_losses)} train entries, {len(test_mean_losses)} test entries, {len(zero_mean_losses)} zero entries")
             else:
                 logger.warning(
@@ -506,10 +532,12 @@ def run(cfg, quick=False):
         zero_train_mean_losses.extend(
             [float('nan')] * (epoch_counter - len(zero_train_mean_losses))
         )
+    # Older checkpoints did not record this; estimate_train_samples fills the gaps
+    train_samples = (train_samples + [float('nan')] * epoch_counter)[:epoch_counter]
     rng = jax.random.PRNGKey(seed + 1)
 
     for curriculum_idx, current_curriculum in enumerate(window_curriculums):
-        best_stage_loss = 100000 #just a large number to start off with covering all loss types.
+        best_stage_gain = -np.inf  # best improvement on the zero model so far this stage
         epochs_without_improvement=0 # resets each stage
         current_batch_steps = current_curriculum * steps_per_curriculum
         current_n_samples   = nsteps // current_batch_steps
@@ -565,6 +593,7 @@ def run(cfg, quick=False):
             zero_train_losses_accum = []
             test_losses_accum = []
             zero_losses_accum = []
+            epoch_train_samples = 0
             current_time_to_train_seconds = 0.0
             batch_counter = 0
             train_rng, test_rng, rng = jax.random.split(rng, 3)
@@ -630,6 +659,8 @@ def run(cfg, quick=False):
                         n_discard, discard_flags.size, float(np.max(max_cfls)), cfl_limit,
                     )
                 train_losses_accum.extend([float(loss) for loss, discarded in zip(losses, discard_flags) if not discarded])
+                if not np.any(discard_flags):
+                    epoch_train_samples += windows.shape[0] * current_batch_steps
                 zero_train_losses_accum.extend(
                     float(loss)
                     for loss, discarded in zip(zero_train_losses, discard_flags)
@@ -683,6 +714,7 @@ def run(cfg, quick=False):
             zero_train_mean_losses.append(zero_train_mean)
             test_mean_losses.append(test_mean)
             zero_mean_losses.append(zero_mean)
+            train_samples.append(epoch_train_samples)
             window_train_epoch_means.append(train_mean)
             window_zero_train_epoch_means.append(zero_train_mean)
             window_test_epoch_means.append(test_mean)
@@ -709,6 +741,7 @@ def run(cfg, quick=False):
                         "zero_train": zero_train_mean_losses,
                         "test": test_mean_losses,
                         "zero": zero_mean_losses,
+                        "train_samples": train_samples,
                     },
                     optimizer_step_count=optimizer_step_count,
                 )
@@ -745,8 +778,9 @@ def run(cfg, quick=False):
 
             # patience clause
             # variance between traj runs is huge so the best performance is measured by deviation from zero closure run.
-            if zero_mean-test_mean<best_stage_loss:
-                best_stage_loss = zero_mean-test_mean
+            # A larger gain is better; a NaN gain counts as no improvement
+            if zero_mean - test_mean > best_stage_gain:
+                best_stage_gain = zero_mean - test_mean
                 epochs_without_improvement = 0
             else:
                 epochs_without_improvement+=1
@@ -815,6 +849,10 @@ def run(cfg, quick=False):
         "test": test_mean_losses,
         "zero": zero_mean_losses,  # Per-epoch zero losses with curriculum progression
         'n_epochs': n_epochs,
+        "train_samples": estimate_train_samples(
+            train_samples, len(train_mean_losses), n_epochs, n_train, nsteps,
+            window_curriculums, steps_per_curriculum,
+        ),
     }
     trajectories["grid"] = lr_model.get_grid()
     trajectories["params"] = params
@@ -842,25 +880,31 @@ def run(cfg, quick=False):
         truth[:n_common]
     )
     zero_validation_loss_rollout = per_step_configured_loss(zero_rollout_residuals)
-    validation_loss_rollout_std = None
-    zero_validation_loss_rollout_std = None
+    # Per-trajectory curves over all the validation trajectories, for the plots'
+    # 95% intervals; None in quick mode, which only uses the first trajectory
+    members = None
     if ensemble:
-        # Mean and standard deviation over the held-out trajectories
-        def ensemble_stats(first_loss, field):
-            losses = np.stack([first_loss] + [
-                per_step_configured_loss(
-                    jnp.asarray(member[field][:n_common] - member["truth"][:n_common])
-                )
-                for member in ensemble
-            ])
-            return losses.mean(axis=0), losses.std(axis=0, ddof=1)
+        all_members = [
+            {"truth": truth[:n_common], "pred": prediction[:n_common], "zero": np.asarray(zero_prediction)}
+        ] + [
+            {field: np.asarray(member[field][:n_common]) for field in ("truth", "pred", "zero")}
+            for member in ensemble
+        ]
 
-        validation_loss_rollout, validation_loss_rollout_std = ensemble_stats(
-            validation_loss_rollout, "pred"
-        )
-        zero_validation_loss_rollout, zero_validation_loss_rollout_std = ensemble_stats(
-            zero_validation_loss_rollout, "zero"
-        )
+        def stack(curve):
+            return np.stack([curve(member) for member in all_members])
+
+        members = {
+            "loss": stack(lambda m: per_step_configured_loss(jnp.asarray(m["pred"] - m["truth"]))),
+            "zero_loss": stack(lambda m: per_step_configured_loss(jnp.asarray(m["zero"] - m["truth"]))),
+            "correlation": stack(lambda m: rollout_correlation(m["pred"], m["truth"])[0]),
+            "zero_correlation": stack(lambda m: rollout_correlation(m["zero"], m["truth"])[0]),
+            "ke_spectrum": stack(lambda m: mean_ke_spectrum(m["pred"], lr_model.get_grid())[1]),
+            "truth_ke_spectrum": stack(lambda m: mean_ke_spectrum(m["truth"], lr_model.get_grid())[1]),
+        }
+        # The plotted rollout loss is the mean over the trajectories
+        validation_loss_rollout = members["loss"].mean(axis=0)
+        zero_validation_loss_rollout = members["zero_loss"].mean(axis=0)
     validation_mae_rollout = jax.device_get(
         jnp.mean(jnp.abs(rollout_residuals), axis=(1, 2, 3))
     )
@@ -888,8 +932,7 @@ def run(cfg, quick=False):
     loss_name = cfg["architectures"][model_type]["loss"]
     trajectories["loss_rollout"] = validation_loss_rollout
     trajectories["zero_loss_rollout"] = zero_validation_loss_rollout
-    trajectories["loss_rollout_std"] = validation_loss_rollout_std
-    trajectories["zero_loss_rollout_std"] = zero_validation_loss_rollout_std
+    trajectories["rollout_members"] = members
     trajectories["correlation_rollout"] = validation_correlation_rollout
     trajectories["zero_correlation_rollout"] = zero_validation_correlation_rollout
     trajectories["loss_name"] = loss_name
@@ -899,11 +942,11 @@ def run(cfg, quick=False):
         "validation_loss": validation_loss,
         "validation_mae": validation_mae,
         "validation_loss_rollout": validation_loss_rollout,
-        "validation_loss_rollout_std": validation_loss_rollout_std,
+        "rollout_members": members,
+        "n_parameters": count_parameters(closure),
         "validation_mae_rollout": validation_mae_rollout,
         "zero_validation_loss": zero_validation_loss,
         "zero_validation_loss_rollout": zero_validation_loss_rollout,
-        "zero_validation_loss_rollout_std": zero_validation_loss_rollout_std,
         "zero_validation_mae": zero_validation_mae,
         "zero_validation_mae_rollout": zero_validation_mae_rollout,
         "validation_correlation": validation_correlation,
@@ -1098,9 +1141,11 @@ def main():
                     print(f"{i}. mse={r['mse']:.6E} -> {r['combo']} -> outdir={r['out_dir']}")
 
     # Compare whenever there is more than one trained model, including several
-    # sweep variants of a single architecture type.
+    # sweep variants of a single architecture type. A single configuration gets
+    # the same plots, with 95% intervals over the validation trajectories.
+    single = len(comparison_results) == 1 and not args.quick
     if (
-        len(comparison_results) > 1
+        (len(comparison_results) > 1 or single)
         and not args.dry_run
         and not args.generate_only
         and os.environ.get('HPC_RUN', '0') != '1'
@@ -1128,9 +1173,14 @@ def main():
             "multi_loss",
             "loss_rollout",
             "correlation_rollout",
-            "pareto_validation",
-            "pareto_rollout_accuracy",
+            "data_efficiency",
         ]
+        if not single:  # these compare models with each other
+            comparison_cfg.plotting.plot += [
+                "complexity",
+                "pareto_validation",
+                "pareto_rollout_accuracy",
+            ]
         # These draw a panel per model and layer, so are unreadable for big sweeps
         if len(comparison_results) <= MAX_PV_COMPARISON_MODELS:
             comparison_cfg.plotting.plot += ["pv_rollout", "pv_final_snapshot"]

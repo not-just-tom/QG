@@ -157,6 +157,55 @@ _OTHER_ARCHITECTURE_STYLE = ("0.6", "d")
 _DIVERGENCE_FACTOR = 10.0
 
 
+def mean_ke_spectrum(q, grid):
+    """Time-mean isotropic KE spectrum of a (time, layer, y, x) PV trajectory,
+    over its finite frames only. Returns ``(k, E)``."""
+    q = np.asarray(q)
+    q = q[np.isfinite(q).reshape(q.shape[0], -1).all(axis=1)]
+    if q.shape[0] == 0:
+        return None, None
+    psi = invert_pv_to_psi(q, grid)
+    u, v = velocity_from_psi(psi, grid)
+    spec = isotropic_ke_spectrum(u, v, grid)
+    return np.asarray(spec["k"]).ravel(), np.asarray(spec["E"]).ravel()
+
+
+def _ensemble_band(members):
+    """Mean over the validation trajectories (rows of `members`) and the
+    half-width of its 95% confidence interval (Student t, n - 1 dof).
+
+    Returns ``(mean, half_width)``, or ``(None, None)`` with fewer than two rows.
+    """
+    if members is None:
+        return None, None
+    members = np.asarray(members, dtype=float)
+    if members.ndim != 2 or members.shape[0] < 2:
+        return None, None
+    from scipy.stats import t
+    n = members.shape[0]
+    half = t.ppf(0.975, n - 1) * members.std(axis=0, ddof=1) / np.sqrt(n)
+    return members.mean(axis=0), half
+
+
+def _shade_band(ax, x, mean, half, colour, floor=None):
+    """Shade mean +/- half; `floor` clips the lower edge (e.g. 0 for losses)."""
+    if half is None:
+        return
+    n = len(x)
+    lower, upper = mean[:n] - half[:n], mean[:n] + half[:n]
+    if floor is not None:
+        lower = np.maximum(lower, floor)
+    ax.fill_between(x, lower, upper, color=colour, alpha=0.2, linewidth=0, zorder=1)
+
+
+_BAND_LABEL = "shading: 95% CI of the mean\nover the validation trajectories"
+
+
+def _band_handle():
+    from matplotlib.patches import Patch
+    return Patch(color="0.6", alpha=0.4, label=_BAND_LABEL)
+
+
 def _divergence_cutoffs(curves):
     """Find where each error curve stops being worth plotting.
 
@@ -1983,14 +2032,34 @@ class MultiModelComparisonDiagnostic(Diagnostic):
         k_damping = 0.65 * np.pi / grid.dx
         
         fig, ax = plt.subplots(figsize=(9, 5))
-        styles = _model_styles(trajs["model_results"])
-        cutoffs, _, _ = _mae_cutoffs(trajs["model_results"])
+        results = trajs["model_results"]
+        styles = _model_styles(results)
+        cutoffs, _, _ = _mae_cutoffs(results)
+        # With several validation trajectories, every spectrum is their mean
+        members = next(
+            (r["rollout_members"] for r in results.values() if r.get("rollout_members")),
+            None,
+        )
+        truth_half = None
+        if members is not None:
+            E_truth_avg, truth_half = _ensemble_band(members["truth_ke_spectrum"])
         truth_line, = ax.loglog(
             k[1:], E_truth_avg[1:], label="Truth", color="black", linewidth=2, zorder=4
         )
+        _shade_band(ax, k[1:], E_truth_avg[1:], None if truth_half is None else truth_half[1:], "black")
+        banded = truth_half is not None
 
         shown = []
         for model_name in model_names:
+            model_members = results[model_name].get("rollout_members")
+            if model_members is not None:
+                E_mean, half = _ensemble_band(model_members["ke_spectrum"])
+                if E_mean is not None and np.all(np.isfinite(E_mean)):
+                    line = _plot_model_line(ax, k[1:], E_mean[1:], styles[model_name])
+                    if styles[model_name].best:
+                        _shade_band(ax, k[1:], E_mean[1:], half[1:], line.get_color())
+                    shown.append(model_name)
+                    continue
             q_pred = trajs.get(f"pred_{model_name}")
             if q_pred is None:
                 continue
@@ -2015,7 +2084,9 @@ class MultiModelComparisonDiagnostic(Diagnostic):
         ax.set_title("KE Spectrum Comparison")
         ax.grid(True, which="both", alpha=0.3)
         _save_with_key(
-            fig, out_path, [truth_line, damping_line, *_model_key(styles, shown)]
+            fig, out_path,
+            [truth_line, damping_line, *_model_key(styles, shown)]
+            + ([_band_handle()] if banded else []),
         )
 
 
@@ -2075,22 +2146,12 @@ class MultiModelLossRolloutDiagnostic(Diagnostic):
     output = "png"
 
     @staticmethod
-    def _shade_std(ax, line, std):
-        """Shade +/- one standard deviation around a mean-loss line."""
-        if std is None:
-            return
+    def _shade(ax, line, members, key):
+        """Shade the 95% interval of `members[key]` around a mean-loss line."""
         steps, mean = line.get_data()
-        std = np.asarray(std)[:mean.size]  # the line may stop early
-        if std.shape != mean.shape:
-            raise ValueError("Loss standard deviation must match the loss shape")
-        ax.fill_between(
-            steps,
-            np.maximum(mean - std, 0.0),  # the losses cannot be negative
-            mean + std,
-            color=line.get_color(),
-            alpha=0.2,
-            linewidth=0,
-        )
+        _, half = _ensemble_band(None if members is None else members[key])
+        _shade_band(ax, steps, mean, half, line.get_color(), floor=0.0)
+        return half is not None
 
     def run(self, trajs, out_path, cadence):
         model_names = trajs.get("model_names", [])
@@ -2116,6 +2177,7 @@ class MultiModelLossRolloutDiagnostic(Diagnostic):
                 loss_name = str(results[name].get("loss_name", "configured loss"))
                 groups.setdefault(loss_name, []).append(name)
             zero_lines = []
+            banded = False
             for loss_name, names in groups.items():
                 curves = [losses[name] for name in names]
                 baseline = next(
@@ -2135,8 +2197,8 @@ class MultiModelLossRolloutDiagnostic(Diagnostic):
                         ax, np.arange(1, cutoff + 1), loss[:cutoff], styles[name]
                     )
                     if styles[name].best:
-                        self._shade_std(
-                            ax, line, results[name].get("validation_loss_rollout_std")
+                        banded |= self._shade(
+                            ax, line, results[name].get("rollout_members"), "loss"
                         )
                     if cutoff < loss.size:
                         print(f"{name}: loss plotted to step {cutoff} of {loss.size}")
@@ -2150,27 +2212,33 @@ class MultiModelLossRolloutDiagnostic(Diagnostic):
                         zorder=4,
                         label="zero closure (physics only)",
                     )
-                    self._shade_std(
-                        ax, zero_line, baseline.get("zero_validation_loss_rollout_std")
+                    banded |= self._shade(
+                        ax, zero_line, baseline.get("rollout_members"), "zero_loss"
                     )
                     zero_lines.append(zero_line)
             handles = [*_model_key(styles, model_names), *zero_lines[:1]]
+            if banded:
+                handles.append(_band_handle())
         else:
             loss = _check_rollout_curve(trajs["loss_rollout"], None, "model")
             n_steps = loss.size
-            curves = [(loss, trajs.get("loss_rollout_std"), {"label": "model"})]
+            members = trajs.get("rollout_members")
+            curves = [(loss, "loss", {"label": "model"})]
             if trajs.get("zero_loss_rollout") is not None:
                 curves.append((
                     _check_rollout_curve(trajs["zero_loss_rollout"], n_steps, "zero model"),
-                    trajs.get("zero_loss_rollout_std"),
+                    "zero_loss",
                     {"label": "zero", "linestyle": "--", "color": "C2"},
                 ))
             cutoffs, _ = _divergence_cutoffs([values for values, _, _ in curves])
             handles = []
-            for (values, std, kwargs), cutoff in zip(curves, cutoffs):
+            banded = False
+            for (values, key, kwargs), cutoff in zip(curves, cutoffs):
                 line, = ax.plot(np.arange(1, cutoff + 1), values[:cutoff], **kwargs)
-                self._shade_std(ax, line, std)
+                banded |= self._shade(ax, line, members, key)
                 handles.append(line)
+            if banded:
+                handles.append(_band_handle())
 
         _span_rollout(ax, n_steps)
         ax.set_xlabel("Validation rollout step")
@@ -2201,17 +2269,26 @@ class MultiModelCorrelationRolloutDiagnostic(Diagnostic):
             styles = _model_styles(results)
             cutoffs, zero_cutoff, _ = _mae_cutoffs(results)
             n_steps = 0
+            banded = False
+            zero_members = None
             for name in model_names:
                 corr = _check_rollout_curve(
                     results[name].get("validation_correlation_rollout"), None, name
                 )
+                members = results[name].get("rollout_members")
+                mean, half = _ensemble_band(None if members is None else members["correlation"])
+                if mean is not None:
+                    corr = mean  # with several validation trajectories, plot their mean
                 n_steps = max(n_steps, corr.size)
                 cutoff = cutoffs.get(name, corr.size)
-                _plot_model_line(
-                    ax, np.arange(1, cutoff + 1), corr[:cutoff], styles[name]
-                )
+                steps = np.arange(1, cutoff + 1)
+                line = _plot_model_line(ax, steps, corr[:cutoff], styles[name])
+                if styles[name].best and half is not None:
+                    _shade_band(ax, steps, corr, half, line.get_color())
+                    banded = True
                 if zero_corr is None:
                     zero_corr = results[name].get("zero_validation_correlation_rollout")
+                    zero_members = members
             handles = _model_key(styles, model_names)
         else:
             corr = _check_rollout_curve(trajs["correlation_rollout"], None, "model")
@@ -2220,16 +2297,33 @@ class MultiModelCorrelationRolloutDiagnostic(Diagnostic):
             errors = [trajs.get(key) for key in ("loss_rollout", "zero_loss_rollout")]
             if all(error is not None for error in errors):
                 (cutoff, zero_cutoff), _ = _divergence_cutoffs(errors)
-            handles = ax.plot(np.arange(1, cutoff + 1), corr[:cutoff], label="model")
+            members = zero_members = trajs.get("rollout_members")
+            mean, half = _ensemble_band(None if members is None else members["correlation"])
+            if mean is not None:
+                corr = mean
+            steps = np.arange(1, cutoff + 1)
+            handles = ax.plot(steps, corr[:cutoff], label="model")
+            _shade_band(ax, steps, corr, half, handles[0].get_color())
+            banded = half is not None
             zero_corr = trajs.get("zero_correlation_rollout")
         if zero_corr is not None:
-            zero_corr = _check_rollout_curve(zero_corr, None, "zero model")[:zero_cutoff]
+            zero_corr = _check_rollout_curve(zero_corr, None, "zero model")
+            mean, half = _ensemble_band(
+                None if zero_members is None else zero_members["zero_correlation"]
+            )
+            if mean is not None:
+                zero_corr = mean
+            zero_corr = zero_corr[:zero_cutoff]
+            steps = np.arange(1, zero_corr.size + 1)
             zero_line, = ax.plot(
-                np.arange(1, zero_corr.size + 1), zero_corr,
+                steps, zero_corr,
                 color="black", linestyle=":", linewidth=1.8, zorder=4,
                 label="zero closure (physics only)",
             )
+            _shade_band(ax, steps, zero_corr, half, "black")
             handles.append(zero_line)
+        if banded:
+            handles.append(_band_handle())
         _span_rollout(ax, n_steps)
         ax.axhline(1.0, color="k", linestyle=":", alpha=0.4)
         ax.set_xlabel("Validation rollout step")
@@ -2238,6 +2332,84 @@ class MultiModelCorrelationRolloutDiagnostic(Diagnostic):
         ax.set_ylim(top=1.02)
         ax.grid(True, alpha=0.3)
         _save_with_key(fig, out_path, handles)
+
+
+class ComplexityDiagnostic(Diagnostic):
+    """Rollout PV correlation against the number of trainable parameters."""
+    name = "complexity"
+    output = "png"
+
+    def run(self, trajs, out_path, cadence):
+        results = trajs.get("model_results", {})
+        scores, zero_score = _correlation_scores(results)
+        # Models without trainable parameters (the zero closure, physics-based
+        # closures) can't go on a log axis; the zero closure is the baseline.
+        names = [
+            name for name, result in results.items()
+            if result.get("n_parameters") and np.isfinite(scores[name])
+        ]
+        if not names:
+            print("No models with trainable parameters and a finite correlation")
+            return
+        params = np.asarray([results[name]["n_parameters"] for name in names], dtype=float)
+        correlations = np.asarray([scores[name] for name in names])
+        styles = _model_styles(results)
+
+        fig, ax = plt.subplots(figsize=(9, 6))
+        _scatter_models(ax, params, correlations, names, styles)
+        front = _pareto_front(params, correlations)
+        front_line, = ax.plot(
+            params[front], correlations[front], "--", linewidth=1.5, color="0.35",
+            zorder=2, label="Pareto front",
+        )
+        handles = [*_model_key(styles, names, scatter=True), front_line]
+        if np.isfinite(zero_score):
+            handles.append(ax.axhline(
+                zero_score, color="black", linestyle=":", label="zero closure (physics only)",
+            ))
+        ax.set_xscale("log")
+        ax.set_xlabel("Trainable parameters")
+        ax.set_ylabel("Rollout PV correlation with truth")
+        ax.set_title("Model complexity vs correlation")
+        ax.grid(True, which="both", alpha=0.3)
+        _save_with_key(fig, out_path, handles)
+
+
+class DataEfficiencyDiagnostic(Diagnostic):
+    """Test loss relative to the no-closure model, against training data seen."""
+    name = "data_efficiency"
+    output = "png"
+
+    def run(self, trajs, out_path, cadence):
+        results = trajs.get("model_results", {})
+        styles = _model_styles(results)
+        fig, ax = plt.subplots(figsize=(9, 5))
+        shown = []
+        for name, result in results.items():
+            history = result.get("loss_history") or {}
+            test = np.asarray(history.get("test", []), dtype=float)
+            zero = np.asarray(history.get("zero", []), dtype=float)
+            samples = np.asarray(history.get("train_samples", []), dtype=float)
+            n = min(test.size, zero.size, samples.size)
+            if n == 0:
+                continue
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ratio = test[:n] / zero[:n]
+            _plot_model_line(ax, np.cumsum(samples[:n]), ratio, styles[name])
+            shown.append(name)
+        if not shown:
+            plt.close(fig)
+            print("No training histories with data counts available")
+            return
+        baseline = ax.axhline(
+            1.0, color="black", linestyle=":", label="no better than zero closure",
+        )
+        ax.set_yscale("log")
+        ax.set_xlabel("Training snapshots seen (low-res steps, cumulative)")
+        ax.set_ylabel("Test loss / zero-closure test loss")
+        ax.set_title("Data efficiency")
+        ax.grid(True, which="both", alpha=0.3)
+        _save_with_key(fig, out_path, [*_model_key(styles, shown), baseline])
 
 
 class ParetoValidationDiagnostic(Diagnostic):
@@ -2793,6 +2965,8 @@ _REGISTRY = {
     "pv_rollout": MultiModelPVRolloutDiagnostic,
     "pv_final_snapshot": MultiModelPVFinalSnapshotDiagnostic,
     "pareto_validation": ParetoValidationDiagnostic,
+    "complexity": ComplexityDiagnostic,
+    "data_efficiency": DataEfficiencyDiagnostic,
     "pareto_rollout_accuracy": ParetoRolloutAccuracyDiagnostic,
 }
 

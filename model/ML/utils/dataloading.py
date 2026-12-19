@@ -178,6 +178,7 @@ def checkpointer(
                             "zero_train": list(losses.get("zero_train", [])),
                             "test": list(losses.get("test", [])),
                             "zero": list(losses.get("zero", [])),
+                            "train_samples": list(losses.get("train_samples", [])),
                         },
                         f,
                         indent=4,
